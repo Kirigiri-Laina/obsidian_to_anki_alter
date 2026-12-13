@@ -1,0 +1,74 @@
+name: Build and release
+
+on:
+  push:
+    branches: [main]
+    tags: ['[0-9]+.[0-9]+.[0-9]+']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - name: Check release version
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(node -p "require('./manifest.json').version")
+          if [[ "$version" != "$GITHUB_REF_NAME" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME differs from manifest version $version"
+            exit 1
+          fi
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+      - run: node --test tests/bundle.test.cjs
+      - name: Package the plugin
+        run: |
+          mkdir -p dist/obsidian-to-anki-plugin
+          cp main.js manifest.json styles.css dist/obsidian-to-anki-plugin/
+          cd dist
+          zip -q obsidian-to-anki-plugin.zip obsidian-to-anki-plugin/*
+          mv obsidian-to-anki-plugin/* .
+          sha256sum main.js manifest.json styles.css obsidian-to-anki-plugin.zip > SHA256SUMS
+      - uses: actions/upload-artifact@v6
+        with:
+          name: plugin
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: plugin
+      - name: Verify and publish the tested files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum --check SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Obsidian_to_Anki Alter $GITHUB_REF_NAME" \
+            --notes '非官方修改版。下载 **obsidian-to-anki-plugin.zip**，将其中的文件夹解压到笔记库的 `.obsidian/plugins/` 下。升级时请保留 `data.json`。
+
+          **首次同步前请备份 Anki 集合和笔记库。** 类型转换保留正向卡，其他旧卡的复习历史不会转移。类型转换需要支持 `/api/v1` 的 AnkiConnect。' \
+            --generate-notes \
+            main.js manifest.json styles.css obsidian-to-anki-plugin.zip SHA256SUMS
