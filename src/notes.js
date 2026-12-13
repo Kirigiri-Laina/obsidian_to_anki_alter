@@ -48,6 +48,29 @@ function parse(response) {
   }
   return response.result;
 }
+function invokeAnkiRpc(method, params) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.addEventListener("error", () => reject(new Error("AnkiConnect RPC connection failed")));
+    xhr.addEventListener("load", () => {
+      try {
+        const response = JSON.parse(xhr.responseText);
+        if (response.jsonrpc !== "2.0" || response.id !== 1) {
+          throw new Error("Note-type conversion requires AnkiConnect /api/v1");
+        }
+        if (response.error) {
+          throw new Error(`${method}: ${response.error.message}`);
+        }
+        resolve(response.result);
+      } catch (error) {
+        reject(error);
+      }
+    });
+    xhr.open("POST", `http://127.0.0.1:${ANKI_PORT}/api/v1`);
+    xhr.setRequestHeader("Content-Type", "application/json");
+    xhr.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }));
+  });
+}
 // All the rest of these functions only return request objects as opposed to actually carrying out the action. For efficiency!
 function request(action, params = {}) {
   return { action, version: 6, params };
@@ -604,9 +627,61 @@ Input must be the note text.
 Does NOT deal with finding the note in the file.*/
 const TAG_PREFIX = "Tags: ";
 const TAG_SEP = " ";
-const ID_REGEXP_STR = String.raw`\n?(?:<!--)?(?:ID: (\d+).*)`;
+const ID_REGEXP_STR = String.raw`\n{0,3}(?:<!--)?(?:ID: (\d+).*)`;
+const TRAILING_NOTE_ID_REGEXP =
+  /^\s*(?:DEL\s*\n{0,3})?(?:<!--)?ID:\s*(\d+)/;
 const TAG_REGEXP_STR = String.raw`(Tags: .*)`;
-const OBS_TAG_REGEXP = /#(\w+)/g;
+// const OBS_TAG_REGEXP = /#(\w+)/g; // upstream (matches inside HTML entities e.g. &#x27;)
+const OBS_TAG_REGEXP = /(?<![&\w])#(\w+)/g; // VAULT PATCH
+// ===== L2+L3+L4: Markdown → Anki pipeline (see Part B MdFieldProcessor / MdToAnkiHtml / AnkiNoteBuilder) =====
+// ===== L1: CardIdentification — field assembly =====
+function assembleRawMdFieldsFromLines(splitLines, fieldNames, fieldFromLine, currentFieldStart) {
+  let fields = {};
+  for (let field of fieldNames) {
+    fields[field] = "";
+  }
+  let current_field = currentFieldStart;
+  for (let line of splitLines) {
+    [line, current_field] = fieldFromLine(line, current_field);
+    fields[current_field] += line + "\n";
+  }
+  for (let key in fields) {
+    fields[key] = fields[key].trim();
+  }
+  return fields;
+}
+function assembleRawMdFieldsFromWords(text, fieldNames) {
+  let fields = {};
+  for (let field of fieldNames) {
+    fields[field] = "";
+  }
+  let current_field = fieldNames[0];
+  for (let word of text.split(" ")) {
+    for (let field of fieldNames) {
+      if (word === field + ":") {
+        current_field = field;
+        word = "";
+      }
+    }
+    fields[current_field] += word + " ";
+  }
+  for (let key in fields) {
+    fields[key] = fields[key].trim();
+  }
+  return fields;
+}
+function assembleRawMdFieldsFromGroups(matchGroups, fieldNames) {
+  let fields = {};
+  for (let index in matchGroups) {
+    fields[fieldNames[index]] = matchGroups[index] ? matchGroups[index] : "";
+  }
+  for (let field of fieldNames) {
+    if (!fields.hasOwnProperty(field)) {
+      fields[field] = "";
+    }
+  }
+  return fields;
+}
 const ANKI_CLOZE_REGEXP = /{{c\d+::[\s\S]+?}}/;
 const CLOZE_ERROR = 42;
 const NOTE_TYPE_ERROR = 69;
@@ -623,6 +698,214 @@ function note_has_clozes(note) {
   }
   return false;
 }
+function resolveClozeIdentifier(identifier, noteType, fields) {
+  if (
+    identifier == null &&
+    (noteType || "").includes("Cloze") &&
+    !note_has_clozes({ fields })
+  ) {
+    return CLOZE_ERROR;
+  }
+  return identifier;
+}
+function splitTagString(tagStr) {
+  if (!tagStr) {
+    return [];
+  }
+  return tagStr
+    .split(TAG_SEP)
+    .map((tag) => tag.trim())
+    .filter(Boolean);
+}
+function managedTagsForNote(file, parsed) {
+  const tagSet = new Set([
+    ...parsed.note.tags.filter(Boolean),
+    ...splitTagString(file.global_tags),
+    ...(file.data.template.tags || []).filter(Boolean),
+  ]);
+  return [...tagSet].join(" ");
+}
+function buildExistingIdSet(ids) {
+  const set = new Set();
+  for (let id of ids || []) {
+    if (id != null && !Number.isNaN(Number(id))) {
+      set.add(String(id));
+    }
+  }
+  return set;
+}
+function peekTrailingNoteId(fileText, position) {
+  const match = fileText.slice(position).match(TRAILING_NOTE_ID_REGEXP);
+  return match ? parseInt(match[1], 10) : null;
+}
+function hasDelMarkerAfterMatch(fileText, position) {
+  return /^\s*DEL\s*(?:\n|$)/m.test(fileText.slice(position));
+}
+function readAnkiActionResult(response) {
+  if (response == null) {
+    return null;
+  }
+  if (typeof response === "number" || typeof response === "boolean") {
+    return response;
+  }
+  if (typeof response === "string") {
+    throw response;
+  }
+  if (
+    typeof response === "object" &&
+    !Array.isArray(response) &&
+    Object.prototype.hasOwnProperty.call(response, "error")
+  ) {
+    return parse(response);
+  }
+  return response;
+}
+function unwrapMultiBatch(batch, label) {
+  if (batch == null) {
+    return null;
+  }
+  if (Array.isArray(batch)) {
+    return batch;
+  }
+  try {
+    return parse(batch);
+  } catch (error) {
+    if (batch.error != null) {
+      console.warn(label, batch.error);
+      return null;
+    }
+    return batch.result ?? null;
+  }
+}
+function isAnkiConnectWrapper(value) {
+  return (
+    value != null &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    Object.prototype.hasOwnProperty.call(value, "error") &&
+    Object.prototype.hasOwnProperty.call(value, "result")
+  );
+}
+function unwrapAnkiConnectResult(result) {
+  if (isAnkiConnectWrapper(result)) {
+    if (result.error != null) {
+      throw result.error;
+    }
+    return unwrapAnkiConnectResult(result.result);
+  }
+  return result;
+}
+function extractNoteInfoEntry(noteResponse) {
+  let entry = noteResponse;
+  try {
+    entry = unwrapAnkiConnectResult(entry);
+  } catch (error) {
+    return { error };
+  }
+  if (entry && Array.isArray(entry.cards)) {
+    return { entry };
+  }
+  return { entry, missingCards: entry != null };
+}
+function reportAnkiActionErrors(result, context) {
+  let errorCount = 0;
+  try {
+    result = unwrapAnkiConnectResult(result);
+  } catch (error) {
+    console.warn(context, error);
+    return 1;
+  }
+  if (result == null) {
+    return 0;
+  }
+  if (typeof result === "number" || typeof result === "boolean") {
+    return 0;
+  }
+  if (typeof result === "string") {
+    if (result.length === 0) {
+      return 0;
+    }
+    console.warn(context, result);
+    return 1;
+  }
+  if (Array.isArray(result)) {
+    for (let i = 0; i < result.length; i++) {
+      errorCount += reportAnkiActionErrors(result[i], `${context} [${i}]`);
+    }
+    return errorCount;
+  }
+  if (typeof result === "object" && result.noteId != null) {
+    return 0;
+  }
+  return 0;
+}
+function reportAnkiMultiBatchErrors(batchResults, label, ownFiles) {
+  try {
+    batchResults = unwrapAnkiConnectResult(batchResults);
+  } catch (error) {
+    console.warn(label, error);
+    return 1;
+  }
+  if (!Array.isArray(batchResults)) {
+    if (batchResults != null) {
+      console.warn(label, "unexpected response shape", batchResults);
+      return 1;
+    }
+    return 0;
+  }
+  let errorCount = 0;
+  for (let fileIndex = 0; fileIndex < batchResults.length; fileIndex++) {
+    const filePath = ownFiles[fileIndex]?.path ?? `index ${fileIndex}`;
+    errorCount += reportAnkiActionErrors(
+      batchResults[fileIndex],
+      `${label} (${filePath})`,
+    );
+  }
+  return errorCount;
+}
+function recordFileScanWarning(data, filePath, missingId = false) {
+  if (data._syncState) {
+    data._syncState.warn(missingId ? `missingId in ${filePath}` : `noteType/other in ${filePath}`);
+    if (missingId && data._syncState.recordMissingId && filePath) {
+      data._syncState.recordMissingId(filePath);
+    }
+  }
+}
+function deferUnresolvedIdNote(file, parsed) {
+  if (!file.deferred_id_notes) {
+    file.deferred_id_notes = [];
+  }
+  file.deferred_id_notes.push({ parsed });
+}
+function ensureGlobalRegExp(regexp) {
+  return regexp.global
+    ? regexp
+    : new RegExp(
+        regexp.source,
+        regexp.flags.includes("g") ? regexp.flags : regexp.flags + "g",
+      );
+}
+function isExistingAnkiNote(identifier, dataOrIds) {
+  if (
+    identifier == null ||
+    identifier === CLOZE_ERROR ||
+    identifier === NOTE_TYPE_ERROR ||
+    Number.isNaN(Number(identifier))
+  ) {
+    return false;
+  }
+  const id = String(identifier);
+  if (dataOrIds instanceof Set) {
+    return dataOrIds.has(id);
+  }
+  if (dataOrIds && dataOrIds.existingIdSet instanceof Set) {
+    return dataOrIds.existingIdSet.has(id);
+  }
+  const ids = Array.isArray(dataOrIds)
+    ? dataOrIds
+    : dataOrIds?.EXISTING_IDS || [];
+  return ids.some((existing) => String(existing) === id);
+}
 class AbstractNote {
   text;
   split_text;
@@ -637,6 +920,7 @@ class AbstractNote {
   formatter;
   curly_cloze;
   highlights_to_cloze;
+  extract_obs_tags;
   no_note_type;
   constructor(
     note_text,
@@ -662,48 +946,91 @@ class AbstractNote {
     this.formatter = formatter;
     this.curly_cloze = curly_cloze;
     this.highlights_to_cloze = highlights_to_cloze;
+    this.extract_obs_tags = false;
   }
   parse(deck, url, frozen_fields_dict, data, context) {
-    let template = JSON.parse(JSON.stringify(data.template));
-    template["modelName"] = this.note_type;
+    this.extract_obs_tags = data.add_obs_tags;
     if (this.no_note_type) {
+      return AnkiNoteBuilder.build({
+        noteType: this.note_type,
+        fields: {},
+        identifier: this.identifier,
+        tags: this.tags,
+        deck,
+        url,
+        frozen_fields_dict,
+        data,
+        formatter: this.formatter,
+        context,
+        no_note_type: true,
+      });
+    }
+    const fields = this.getFields();
+    const identifier = resolveClozeIdentifier(
+      this.identifier,
+      this.note_type,
+      fields,
+    );
+    return AnkiNoteBuilder.build({
+      noteType: this.note_type,
+      fields,
+      identifier,
+      tags: this.tags,
+      deck,
+      url,
+      frozen_fields_dict,
+      data,
+      formatter: this.formatter,
+      context,
+      no_note_type: false,
+    });
+  }
+}
+
+// ===== L4: AnkiNoteBuilder — HTML card payload (no md/html semantic rewrite) =====
+const AnkiNoteBuilder = {
+  build({
+    noteType,
+    fields,
+    identifier,
+    tags,
+    deck,
+    url,
+    frozen_fields_dict,
+    data,
+    formatter,
+    context,
+    no_note_type,
+  }) {
+    let template = JSON.parse(JSON.stringify(data.template));
+    template["modelName"] = noteType;
+    if (no_note_type) {
       return { note: template, identifier: NOTE_TYPE_ERROR };
     }
-    template["fields"] = this.getFields();
+    template["fields"] = fields;
     const file_link_fields = data.file_link_fields;
     if (url) {
-      this.formatter.format_note_with_url(
+      formatter.format_note_with_url(
         template,
         url,
-        file_link_fields[this.note_type],
+        file_link_fields[noteType],
       );
     }
     if (Object.keys(frozen_fields_dict).length) {
-      this.formatter.format_note_with_frozen_fields(
-        template,
-        frozen_fields_dict,
-      );
+      formatter.format_note_with_frozen_fields(template, frozen_fields_dict);
     }
     if (context) {
-      const context_field = data.context_fields[this.note_type];
-      template["fields"][context_field] += context;
-    }
-    if (data.add_obs_tags) {
-      for (let key in template["fields"]) {
-        for (let match of template["fields"][key].matchAll(OBS_TAG_REGEXP)) {
-          this.tags.push(match[1]);
-        }
-        template["fields"][key] = template["fields"][key].replace(
-          OBS_TAG_REGEXP,
-          "",
-        );
+      const context_field = data.context_fields[noteType];
+      if (context_field) {
+        template["fields"][context_field] += context;
       }
     }
-    template["tags"].push(...this.tags);
+    template["tags"].push(...tags);
     template["deckName"] = deck;
-    return { note: template, identifier: this.identifier };
-  }
-}
+    return { note: template, identifier };
+  },
+};
+
 class Note extends AbstractNote {
   getSplitText() {
     return this.text.split("\n");
@@ -725,7 +1052,7 @@ class Note extends AbstractNote {
   getNoteType() {
     return this.split_text[0];
   }
-  fieldFromLine(line) {
+  fieldFromLine(line, current_field) {
     /*From a given line, determine the next field to add text into.
 
         Then, return the stripped line, and the field.*/
@@ -734,27 +1061,25 @@ class Note extends AbstractNote {
         return [line.slice((field + ":").length), field];
       }
     }
-    return [line, this.current_field];
+    return [line, current_field];
+  }
+  assembleRawMdFields() {
+    return assembleRawMdFieldsFromLines(
+      this.split_text.slice(1),
+      this.field_names,
+      (line, current) => this.fieldFromLine(line, current),
+      this.current_field,
+    );
   }
   getFields() {
-    let fields = {};
-    for (let field of this.field_names) {
-      fields[field] = "";
-    }
-    for (let line of this.split_text.slice(1)) {
-      [line, this.current_field] = this.fieldFromLine(line);
-      fields[this.current_field] += line + "\n";
-    }
-    for (let key in fields) {
-      fields[key] = this.formatter
-        .format(
-          fields[key].trim(),
-          this.note_type.includes("Cloze") && this.curly_cloze,
-          this.highlights_to_cloze,
-        )
-        .trim();
-    }
-    return fields;
+    const raw = this.assembleRawMdFields();
+    return this.formatter.formatRawFields(raw, {
+      noteType: this.note_type,
+      curlyCloze: this.curly_cloze,
+      highlightsToCloze: this.highlights_to_cloze,
+      extractObsTags: this.extract_obs_tags,
+      tagCollector: this,
+    });
   }
 }
 class InlineNote extends AbstractNote {
@@ -787,30 +1112,18 @@ class InlineNote extends AbstractNote {
     this.text = this.text.slice(result.index + result[0].length);
     return result[1];
   }
+  assembleRawMdFields() {
+    return assembleRawMdFieldsFromWords(this.text, this.field_names);
+  }
   getFields() {
-    let fields = {};
-    for (let field of this.field_names) {
-      fields[field] = "";
-    }
-    for (let word of this.text.split(" ")) {
-      for (let field of this.field_names) {
-        if (word === field + ":") {
-          this.current_field = field;
-          word = "";
-        }
-      }
-      fields[this.current_field] += word + " ";
-    }
-    for (let key in fields) {
-      fields[key] = this.formatter
-        .format(
-          fields[key].trim(),
-          this.note_type.includes("Cloze") && this.curly_cloze,
-          this.highlights_to_cloze,
-        )
-        .trim();
-    }
-    return fields;
+    const raw = this.assembleRawMdFields();
+    return this.formatter.formatRawFields(raw, {
+      noteType: this.note_type,
+      curlyCloze: this.curly_cloze,
+      highlightsToCloze: this.highlights_to_cloze,
+      extractObsTags: this.extract_obs_tags,
+      tagCollector: this,
+    });
   }
 }
 class RegexNote {
@@ -822,7 +1135,9 @@ class RegexNote {
   field_names;
   curly_cloze;
   highlights_to_cloze;
+  extract_obs_tags;
   formatter;
+  no_note_type;
   constructor(
     match,
     note_type,
@@ -837,73 +1152,69 @@ class RegexNote {
     this.note_type = note_type;
     this.identifier = id ? parseInt(this.match.pop()) : null;
     this.tags = tags
-      ? this.match.pop().slice(TAG_PREFIX.length).split(TAG_SEP)
+      ? splitTagString(this.match.pop().slice(TAG_PREFIX.length))
       : [];
-    this.field_names = fields_dict[note_type];
+    this.no_note_type = !fields_dict.hasOwnProperty(note_type);
+    if (!this.no_note_type) {
+      this.field_names = fields_dict[note_type];
+    }
     this.curly_cloze = curly_cloze;
     this.formatter = formatter;
     this.highlights_to_cloze = highlights_to_cloze;
+    this.extract_obs_tags = false;
+  }
+  assembleRawMdFields() {
+    return assembleRawMdFieldsFromGroups(
+      this.match.slice(1),
+      this.field_names,
+    );
   }
   getFields() {
-    let fields = {};
-    for (let field of this.field_names) {
-      fields[field] = "";
-    }
-    for (let index in this.match.slice(1)) {
-      fields[this.field_names[index]] = this.match.slice(1)[index]
-        ? this.match.slice(1)[index]
-        : "";
-    }
-    for (let key in fields) {
-      fields[key] = this.formatter
-        .format(
-          fields[key].trim(),
-          this.note_type.includes("Cloze") && this.curly_cloze,
-          this.highlights_to_cloze,
-        )
-        .trim();
-    }
-    return fields;
+    const raw = this.assembleRawMdFields();
+    return this.formatter.formatRawFields(raw, {
+      noteType: this.note_type,
+      curlyCloze: this.curly_cloze,
+      highlightsToCloze: this.highlights_to_cloze,
+      extractObsTags: this.extract_obs_tags,
+      tagCollector: this,
+    });
   }
   parse(deck, url = "", frozen_fields_dict, data, context) {
-    let template = JSON.parse(JSON.stringify(data.template));
-    template["modelName"] = this.note_type;
-    template["fields"] = this.getFields();
-    const file_link_fields = data.file_link_fields;
-    if (url) {
-      this.formatter.format_note_with_url(
-        template,
+    this.extract_obs_tags = data.add_obs_tags;
+    if (this.no_note_type) {
+      return AnkiNoteBuilder.build({
+        noteType: this.note_type,
+        fields: {},
+        identifier: this.identifier,
+        tags: this.tags,
+        deck,
         url,
-        file_link_fields[this.note_type],
-      );
-    }
-    if (Object.keys(frozen_fields_dict).length) {
-      this.formatter.format_note_with_frozen_fields(
-        template,
         frozen_fields_dict,
-      );
+        data,
+        formatter: this.formatter,
+        context,
+        no_note_type: true,
+      });
     }
-    if (context) {
-      const context_field = data.context_fields[this.note_type];
-      template["fields"][context_field] += context;
-    }
-    if (this.note_type.includes("Cloze") && !note_has_clozes(template)) {
-      this.identifier = CLOZE_ERROR; //An error code that says "don't add this note!"
-    }
-    if (data.add_obs_tags) {
-      for (let key in template["fields"]) {
-        for (let match of template["fields"][key].matchAll(OBS_TAG_REGEXP)) {
-          this.tags.push(match[1]);
-        }
-        template["fields"][key] = template["fields"][key].replace(
-          OBS_TAG_REGEXP,
-          "",
-        );
-      }
-    }
-    template["tags"].push(...this.tags);
-    template["deckName"] = deck;
-    return { note: template, identifier: this.identifier };
+    const fields = this.getFields();
+    const identifier = resolveClozeIdentifier(
+      this.identifier,
+      this.note_type,
+      fields,
+    );
+    return AnkiNoteBuilder.build({
+      noteType: this.note_type,
+      fields,
+      identifier,
+      tags: this.tags,
+      deck,
+      url,
+      frozen_fields_dict,
+      data,
+      formatter: this.formatter,
+      context,
+      no_note_type: false,
+    });
   }
 }
 
@@ -922,12 +1233,14 @@ async function settingToData(app, settings, fields_dict) {
     modelName: "",
     fields: {},
     options: {
-      allowDuplicate: false,
+      // allowDuplicate: false, // upstream
+      allowDuplicate: true, // VAULT PATCH
       duplicateScope: "deck",
     },
     tags: [settings.Defaults.Tag],
   };
   result.EXISTING_IDS = await invoke("findNotes", { query: "" });
+  result.existingIdSet = buildExistingIdSet(result.EXISTING_IDS);
   //RegExp section
   result.FROZEN_REGEXP = new RegExp(
     escapeRegex(settings.Syntax["Frozen Fields Line"]) +

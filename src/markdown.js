@@ -1,8 +1,12 @@
 const ANKI_MATH_REGEXP = /(\\\[[\s\S]*?\\\])|(\\\([\s\S]*?\\\))/g;
 const HIGHLIGHT_REGEXP = /==(.*?)==/g;
 const MATH_REPLACE = "OBSTOANKIMATH";
+const OBS_DISPLAY_MATH_REPLACE = "OBSTOANKIOBSDMATH";
+const OBS_INLINE_MATH_REPLACE = "OBSTOANKIOBSIMATH";
+const ANKI_CLOZE_REPLACE = "OBSTOANKICLOZE";
 const INLINE_CODE_REPLACE = "OBSTOANKICODEINLINE";
 const DISPLAY_CODE_REPLACE = "OBSTOANKICODEDISPLAY";
+const OBS_MARK_STYLE = "background-color:#ffeb3b99";
 const CLOZE_REGEXP =
   /(?:(?<!{){(?:c?(\d+)[:|])?(?!{))((?:[^\n][\n]?)+?)(?:(?<!})}(?!}))/g;
 const IMAGE_EXTS = [".png", ".jpg", ".jpeg", ".gif", ".bmp", ".svg", ".tiff"];
@@ -27,6 +31,136 @@ function escapeHtml(unsafe) {
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#039;");
 }
+
+// ===== L2: MdFieldProcessor — raw Markdown field content =====
+function extractObsidianTags(text) {
+  const tags = [];
+  const cleaned = text.replace(OBS_TAG_REGEXP, (match, tag) => {
+    tags.push(tag);
+    return "";
+  });
+  return [cleaned, tags];
+}
+function unescapeObsidianMarkdownEscapes(text) {
+  return text.replace(/\\([\`*_{}\[\]()>#+.!~=|:-])/g, "$1");
+}
+const MdFieldProcessor = {
+  processField(md, options, formatter) {
+    let note_text = md.trim();
+    if (options.extractObsTags && options.tagCollector) {
+      const [cleaned, tags] = extractObsidianTags(note_text);
+      note_text = cleaned;
+      options.tagCollector.tags.push(...tags);
+    }
+    let anki_cloze_matches;
+    let obs_display_math_matches;
+    let obs_inline_math_matches;
+    let inline_code_matches;
+    let display_code_matches;
+    let math_matches;
+    const cloze =
+      (options.noteType || "").includes("Cloze") && options.curlyCloze;
+    const highlights_to_cloze = options.highlightsToCloze;
+    [note_text, anki_cloze_matches] = formatter.censor(
+      note_text,
+      ANKI_CLOZE_REGEXP,
+      ANKI_CLOZE_REPLACE,
+    );
+    [note_text, obs_display_math_matches] = formatter.censor(
+      note_text,
+      OBS_DISPLAY_MATH_REGEXP,
+      OBS_DISPLAY_MATH_REPLACE,
+    );
+    [note_text, obs_inline_math_matches] = formatter.censor(
+      note_text,
+      OBS_INLINE_MATH_REGEXP,
+      OBS_INLINE_MATH_REPLACE,
+    );
+    [note_text, display_code_matches] = formatter.censor(
+      note_text,
+      OBS_DISPLAY_CODE_REGEXP,
+      DISPLAY_CODE_REPLACE,
+    );
+    [note_text, inline_code_matches] = formatter.censor(
+      note_text,
+      OBS_CODE_REGEXP,
+      INLINE_CODE_REPLACE,
+    );
+    note_text = unescapeObsidianMarkdownEscapes(note_text);
+    note_text = formatter.restoreObsidianMathAsAnki(
+      note_text,
+      obs_display_math_matches,
+      obs_inline_math_matches,
+    );
+    [note_text, math_matches] = formatter.censor(
+      note_text,
+      ANKI_MATH_REGEXP,
+      MATH_REPLACE,
+    );
+    if (cloze) {
+      if (highlights_to_cloze) {
+        note_text = note_text.replace(HIGHLIGHT_REGEXP, "{$1}");
+      }
+      note_text = formatter.curly_to_cloze(note_text);
+    }
+    note_text = formatter.getAndFormatMedias(note_text);
+    note_text = formatter.formatLinks(note_text);
+    note_text = note_text.replace(
+      HIGHLIGHT_REGEXP,
+      '<mark style="' + OBS_MARK_STYLE + '">$1</mark>',
+    );
+    return {
+      md: note_text,
+      masks: {
+        math_matches,
+        anki_cloze_matches,
+        inline_code_matches,
+        display_code_matches,
+      },
+    };
+  },
+};
+
+// ===== L3: MdToAnkiHtml — showdown conversion + mask restore =====
+const MdToAnkiHtml = {
+  convertField(processed, formatter) {
+    let note_text = processed.md;
+    const {
+      math_matches,
+      anki_cloze_matches,
+      inline_code_matches,
+      display_code_matches,
+    } = processed.masks;
+    const add_highlight_css = display_code_matches.length > 0;
+    note_text = formatter.decensor(
+      note_text,
+      DISPLAY_CODE_REPLACE,
+      display_code_matches,
+      false,
+    );
+    note_text = formatter.decensor(
+      note_text,
+      INLINE_CODE_REPLACE,
+      inline_code_matches,
+      false,
+    );
+    note_text = converter.makeHtml(note_text);
+    note_text = note_text.replace(/&;/g, "&amp;");
+    note_text = formatter.decensor(note_text, MATH_REPLACE, math_matches, false);
+    note_text = formatter
+      .decensor(note_text, ANKI_CLOZE_REPLACE, anki_cloze_matches, false)
+      .trim();
+    if (note_text.startsWith(PARA_OPEN) && note_text.endsWith(PARA_CLOSE)) {
+      note_text = note_text.slice(PARA_OPEN.length, -1 * PARA_CLOSE.length);
+    }
+    if (add_highlight_css) {
+      note_text =
+        '<link href="' + CODE_CSS_URL + '" rel="stylesheet">' + note_text;
+    }
+    return note_text;
+  },
+};
+
 class FormatConverter {
   file_cache;
   vault_name;
@@ -53,10 +187,33 @@ class FormatConverter {
       note.fields[field] += frozen_fields_dict[note.modelName][field];
     }
   }
+  /*
+  // --- upstream obsidian_to_anki_math() (disabled; conflates $ math with \\[ escapes) ---
   obsidian_to_anki_math(note_text) {
     return note_text
       .replace(OBS_DISPLAY_MATH_REGEXP, "\\[$1\\]")
       .replace(OBS_INLINE_MATH_REGEXP, "\\($1\\)");
+  }
+  // --- end upstream ---
+  */
+  restoreObsidianMathAsAnki(
+    note_text,
+    display_math_matches,
+    inline_math_matches,
+  ) {
+    for (let match of display_math_matches) {
+      note_text = note_text.replace(
+        OBS_DISPLAY_MATH_REPLACE,
+        "\\[" + match.slice(2, -2) + "\\]",
+      );
+    }
+    for (let match of inline_math_matches) {
+      note_text = note_text.replace(
+        OBS_INLINE_MATH_REPLACE,
+        "\\(" + match.slice(1, -1) + "\\)",
+      );
+    }
+    return note_text;
   }
   cloze_repl(_1, match_id, match_content) {
     if (match_id == undefined) {
@@ -120,11 +277,12 @@ class FormatConverter {
   }
   censor(note_text, regexp, mask) {
     /*Take note_text and replace every match of regexp with mask, simultaneously adding it to a string array*/
+    const globalRe = ensureGlobalRegExp(regexp);
     let matches = [];
-    for (let match of note_text.matchAll(regexp)) {
+    for (let match of note_text.matchAll(globalRe)) {
       matches.push(match[0]);
     }
-    return [note_text.replace(regexp, mask), matches];
+    return [note_text.replace(globalRe, mask), matches];
   }
   decensor(note_text, mask, replacements, escape) {
     for (let replacement of replacements) {
@@ -135,9 +293,36 @@ class FormatConverter {
     }
     return note_text;
   }
+  formatRawFields(rawFields, options) {
+    const htmlFields = {};
+    for (let key in rawFields) {
+      const processed = MdFieldProcessor.processField(
+        rawFields[key],
+        options,
+        this,
+      );
+      htmlFields[key] = MdToAnkiHtml.convertField(processed, this).trim();
+    }
+    return htmlFields;
+  }
   format(note_text, cloze, highlights_to_cloze) {
+    const processed = MdFieldProcessor.processField(
+      note_text,
+      {
+        noteType: cloze ? "Cloze" : "",
+        curlyCloze: cloze,
+        highlightsToCloze: highlights_to_cloze,
+        extractObsTags: false,
+      },
+      this,
+    );
+    return MdToAnkiHtml.convertField(processed, this);
+  }
+  // formatObsidianSemantic absorbed into MdFieldProcessor + MdToAnkiHtml
+  /*
+  // --- upstream format() body (obsidian-to-anki-plugin original; disabled) ---
+  format_upstream_DISABLED(note_text, cloze, highlights_to_cloze) {
     note_text = this.obsidian_to_anki_math(note_text);
-    //Extract the parts that are anki math
     let math_matches;
     let inline_code_matches;
     let display_code_matches;
@@ -147,17 +332,17 @@ class FormatConverter {
     [note_text, math_matches] = this.censor(
       note_text,
       ANKI_MATH_REGEXP,
-      MATH_REPLACE,
+      MATH_REPLACE
     );
     [note_text, display_code_matches] = this.censor(
       note_text,
       OBS_DISPLAY_CODE_REGEXP,
-      DISPLAY_CODE_REPLACE,
+      DISPLAY_CODE_REPLACE
     );
     [note_text, inline_code_matches] = this.censor(
       note_text,
       OBS_CODE_REGEXP,
-      INLINE_CODE_REPLACE,
+      INLINE_CODE_REPLACE
     );
     if (cloze) {
       if (highlights_to_cloze) {
@@ -167,31 +352,29 @@ class FormatConverter {
     }
     note_text = this.getAndFormatMedias(note_text);
     note_text = this.formatLinks(note_text);
-    //Special for formatting highlights now, but want to avoid any == in code
     note_text = note_text.replace(
       HIGHLIGHT_REGEXP,
-      String.raw`<mark>$1</mark>`,
+      String.raw`<mark>$1</mark>`
     );
     note_text = this.decensor(
       note_text,
       DISPLAY_CODE_REPLACE,
       display_code_matches,
-      false,
+      false
     );
     note_text = this.decensor(
       note_text,
       INLINE_CODE_REPLACE,
       inline_code_matches,
-      false,
+      false
     );
     note_text = converter.makeHtml(note_text);
     note_text = this.decensor(
       note_text,
       MATH_REPLACE,
       math_matches,
-      true,
+      true
     ).trim();
-    // Remove unnecessary paragraph tag
     if (note_text.startsWith(PARA_OPEN) && note_text.endsWith(PARA_CLOSE)) {
       note_text = note_text.slice(PARA_OPEN.length, -1 * PARA_CLOSE.length);
     }
@@ -201,6 +384,8 @@ class FormatConverter {
     }
     return note_text;
   }
+  // --- end upstream format() ---
+  */
 }
 
 /*Performing plugin operations on markdown file contents*/
@@ -238,7 +423,8 @@ function string_insert(text, position_inserts) {
 function spans(pattern, text) {
   /*Return a list of span-tuples for matches of pattern in text.*/
   let output = [];
-  let matches = text.matchAll(pattern);
+  const globalPattern = ensureGlobalRegExp(pattern);
+  let matches = text.matchAll(globalPattern);
   for (let match of matches) {
     output.push([match.index, match.index + match[0].length]);
   }
@@ -251,7 +437,8 @@ function contained_in(span, spans) {
   );
 }
 function* findignore(pattern, text, ignore_spans) {
-  let matches = text.matchAll(pattern);
+  const globalPattern = ensureGlobalRegExp(pattern);
+  let matches = text.matchAll(globalPattern);
   for (let match of matches) {
     if (
       !contained_in([match.index, match.index + match[0].length], ignore_spans)
@@ -285,8 +472,8 @@ class AbstractFile {
     this.path = path;
     this.url = url;
     this.original_file = this.file;
-    this.file_cache = file_cache;
-    this.formatter = new FormatConverter(file_cache, this.data.vault_name);
+    this.file_cache = file_cache ?? {};
+    this.formatter = new FormatConverter(this.file_cache, this.data.vault_name);
   }
   setup_frozen_fields_dict() {
     let frozen_fields_dict = {};
@@ -300,6 +487,15 @@ class AbstractFile {
     }
     for (let match of this.file.matchAll(this.data.FROZEN_REGEXP)) {
       const [note_type, fields] = [match[1], match[2]];
+      if (!this.data.fields_dict.hasOwnProperty(note_type)) {
+        console.warn(
+          "Unknown note type in frozen fields:",
+          note_type,
+          "in file",
+          this.path,
+        );
+        continue;
+      }
       const virtual_note = note_type + "\n" + fields;
       const parsed_fields = new Note(
         virtual_note,
@@ -393,24 +589,25 @@ class AbstractFile {
     return notesInfo(IDs);
   }
   getChangeDecks() {
-    return changeDeck(this.card_ids, this.target_deck);
+    return changeDeck(this.card_ids ?? [], this.target_deck);
   }
   getClearTags() {
-    let IDs = [];
+    let actions = [];
     for (let parsed of this.notes_to_edit) {
-      IDs.push(parsed.identifier);
+      const tags = managedTagsForNote(this, parsed);
+      if (tags) {
+        actions.push(removeTags([parsed.identifier], tags));
+      }
     }
-    return removeTags(IDs, this.tags.join(" "));
+    return multi(actions);
   }
   getAddTags() {
     let actions = [];
     for (let parsed of this.notes_to_edit) {
-      actions.push(
-        addTags(
-          [parsed.identifier],
-          parsed.note.tags.join(" ") + " " + this.global_tags,
-        ),
-      );
+      const tags = managedTagsForNote(this, parsed);
+      if (tags) {
+        actions.push(addTags([parsed.identifier], tags));
+      }
     }
     return multi(actions);
   }
@@ -463,6 +660,9 @@ class AllFile extends AbstractFile {
     this.regex_id_indexes = [];
     this.notes_to_edit = [];
     this.notes_to_delete = [];
+    this.card_ids = [];
+    this.note_ids = [];
+    this.deferred_id_notes = [];
   }
   scanNotes() {
     for (let note_match of this.file.matchAll(this.data.NOTE_REGEXP)) {
@@ -488,10 +688,10 @@ class AllFile extends AbstractFile {
       );
       if (parsed.identifier == null) {
         // Need to make sure global_tags get added
-        parsed.note.tags.push(...this.global_tags.split(TAG_SEP));
+        parsed.note.tags.push(...splitTagString(this.global_tags));
         this.notes_to_add.push(parsed.note);
         this.id_indexes.push(position);
-      } else if (!this.data.EXISTING_IDS.includes(parsed.identifier)) {
+      } else if (!isExistingAnkiNote(parsed.identifier, this.data)) {
         if (parsed.identifier == CLOZE_ERROR) {
           continue;
         }
@@ -503,6 +703,7 @@ class AllFile extends AbstractFile {
             " in file ",
             this.path,
           );
+          recordFileScanWarning(this.data, this.path);
         } else {
           console.warn(
             "Note with id",
@@ -511,6 +712,8 @@ class AllFile extends AbstractFile {
             this.path,
             " does not exist in Anki!",
           );
+          recordFileScanWarning(this.data, this.path, true);
+          deferUnresolvedIdNote(this, parsed);
         }
       } else {
         this.notes_to_edit.push(parsed);
@@ -541,10 +744,10 @@ class AllFile extends AbstractFile {
       );
       if (parsed.identifier == null) {
         // Need to make sure global_tags get added
-        parsed.note.tags.push(...this.global_tags.split(TAG_SEP));
+        parsed.note.tags.push(...splitTagString(this.global_tags));
         this.inline_notes_to_add.push(parsed.note);
         this.inline_id_indexes.push(position);
-      } else if (!this.data.EXISTING_IDS.includes(parsed.identifier)) {
+      } else if (!isExistingAnkiNote(parsed.identifier, this.data)) {
         // Need to show an error
         if (parsed.identifier == CLOZE_ERROR) {
           continue;
@@ -556,6 +759,8 @@ class AllFile extends AbstractFile {
           this.path,
           " does not exist in Anki!",
         );
+        recordFileScanWarning(this.data, this.path, true);
+        deferUnresolvedIdNote(this, parsed);
       } else {
         this.notes_to_edit.push(parsed);
       }
@@ -589,9 +794,24 @@ class AllFile extends AbstractFile {
             this.data.add_context ? this.getContextAtIndex(match.index) : "",
           );
           if (search_id) {
-            if (!this.data.EXISTING_IDS.includes(parsed.identifier)) {
+            if (!isExistingAnkiNote(parsed.identifier, this.data)) {
+              if (parsed.identifier == null) {
+                this.ignore_spans.pop();
+                continue;
+              }
               if (parsed.identifier == CLOZE_ERROR) {
                 // This means it wasn't actually a note! So we should remove it from ignore_spans
+                this.ignore_spans.pop();
+                continue;
+              }
+              if (parsed.identifier == NOTE_TYPE_ERROR) {
+                console.warn(
+                  "Did not recognise note type ",
+                  parsed.note.modelName,
+                  " in file ",
+                  this.path,
+                );
+                recordFileScanWarning(this.data, this.path);
                 this.ignore_spans.pop();
                 continue;
               }
@@ -602,6 +822,8 @@ class AllFile extends AbstractFile {
                 this.path,
                 " does not exist in Anki!",
               );
+              recordFileScanWarning(this.data, this.path, true);
+              deferUnresolvedIdNote(this, parsed);
             } else {
               this.notes_to_edit.push(parsed);
             }
@@ -611,7 +833,29 @@ class AllFile extends AbstractFile {
               this.ignore_spans.pop();
               continue;
             }
-            parsed.note.tags.push(...this.global_tags.split(TAG_SEP));
+            if (parsed.identifier == NOTE_TYPE_ERROR) {
+              console.warn(
+                "Did not recognise note type ",
+                parsed.note.modelName,
+                " in file ",
+                this.path,
+              );
+              recordFileScanWarning(this.data, this.path);
+              this.ignore_spans.pop();
+              continue;
+            }
+            const afterPos = match.index + match[0].length;
+            if (hasDelMarkerAfterMatch(this.file, afterPos)) {
+              continue;
+            }
+            const trailingId = peekTrailingNoteId(this.file, afterPos);
+            if (
+              trailingId != null &&
+              isExistingAnkiNote(trailingId, this.data)
+            ) {
+              continue;
+            }
+            parsed.note.tags.push(...splitTagString(this.global_tags));
             this.regex_notes_to_add.push(parsed.note);
             this.regex_id_indexes.push(match.index + match[0].length);
           }
