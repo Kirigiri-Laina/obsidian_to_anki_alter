@@ -1,0 +1,14 @@
+{
+  "name": "obsidian-to-anki-alter",
+  "private": true,
+  "license": "GPL-3.0",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node tests/note-type-sync.test.cjs"
+  },
+  "devDependencies": {
+    "acorn": "8.15.0",
+    "prettier": "3.6.2"
+  }
+}

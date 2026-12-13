@@ -1,0 +1,235 @@
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const { spawn } = require("node:child_process");
+const { createInterface } = require("node:readline");
+
+const [python, packages, addon] = process.argv.slice(2);
+if (!addon) throw new Error("Usage: node note-type-sync.test.cjs <Python 3.13> <Anki app_packages> <AnkiConnect directory>");
+const native = spawn(python, [path.join(__dirname, "native-anki-fixture.py"), packages, addon], {
+  stdio: ["pipe", "pipe", "inherit"],
+});
+const pending = [];
+createInterface({ input: native.stdout }).on("line", (line) => {
+  let response;
+  try { response = JSON.parse(line); } catch { return; }
+  const next = pending.shift();
+  if (!next) throw new Error(`Unexpected fixture output: ${line}`);
+  response.error ? next.reject(new Error(response.error)) : next.resolve(response.result);
+});
+native.on("exit", (code) => {
+  for (const next of pending.splice(0)) next.reject(new Error(`Native fixture exited: ${code}`));
+});
+function call(message) {
+  return new Promise((resolve, reject) => {
+    pending.push({ resolve, reject });
+    native.stdin.write(JSON.stringify(message) + "\n");
+  });
+}
+const calls = [];
+let fault = null;
+class XMLHttpRequest {
+  constructor() { this.listeners = {}; }
+  addEventListener(event, callback) { this.listeners[event] = callback; }
+  open(method, url) { this.url = url; }
+  setRequestHeader() {}
+  async send(body) {
+    const request = JSON.parse(body);
+    const rpc = this.url.endsWith("/api/v1");
+    calls.push(request);
+    try {
+      if (fault?.(request)) throw new Error("Injected conversion failure");
+      const result = await call(rpc ? { kind: "rpc", method: request.method, params: request.params } :
+        { kind: "legacy", action: request.action, params: request.params });
+      this.responseText = JSON.stringify(rpc ? { jsonrpc: "2.0", id: 1, result } : { result, error: null });
+    } catch (error) {
+      this.responseText = JSON.stringify(rpc ? { jsonrpc: "2.0", id: 1, error: { message: error.message } } :
+        { result: null, error: error.message });
+    }
+    this.listeners.load();
+  }
+}
+const context = vm.createContext({
+  require: (name) => name === "obsidian" ? { Plugin: class {}, PluginSettingTab: class {}, Notice: class {} } : require(name),
+  module: { exports: {} }, exports: {}, XMLHttpRequest, console: { log() {}, info() {}, warn() {}, error() {} },
+  Set, Map, Buffer, setTimeout, clearTimeout,
+});
+vm.runInContext(fs.readFileSync(path.join(__dirname, "../main.js"), "utf8") +
+  "\nmodule.exports.__test = { FileManager, AbstractFile, MyPlugin };", context);
+const { FileManager, AbstractFile, MyPlugin } = context.module.exports.__test;
+const basic = "Basic", reversed = "Basic (and reversed card)", cloze = "Cloze";
+function setup(before, target, front) {
+  const parsed = { identifier: before.noteId, note: { modelName: target,
+    fields: { Front: front || (target === cloze ? "{{c1::updated}} {{c3::new deletion}}" : "updated front"),
+      Comment: "updated comment", Back: "updated back" }, tags: ["Obsidian_to_Anki", "synced"] } };
+  const data = { ignored_file_globs: [], EXISTING_IDS: [before.noteId], template: { tags: ["Obsidian_to_Anki"] } };
+  const file = Object.assign(Object.create(AbstractFile.prototype), {
+    path: "fixture.md", data, notes_to_edit: [parsed], all_notes_to_add: [], notes_to_delete: [],
+    note_ids: [], deferred_id_notes: [], formatter: { detectedMedia: new Set() },
+    target_deck: "Conversion test", global_tags: "file_tag", file: "unchanged", original_file: "unchanged",
+    getHash() { return "new-hash"; }, writeIDs() {}, removeEmpties() {},
+  });
+  const app = { vault: { async modify() { throw new Error("Unexpected Markdown write"); } } };
+  const manager = new FileManager(app, data, [], { "fixture.md": "old-hash" }, []);
+  manager.ownFiles = [file]; manager.files = [{ path: file.path }];
+  return { manager, file, parsed };
+}
+function verify(before, after, parsed) {
+  assert.equal(after.noteId, before.noteId);
+  assert.equal(after.modelName, parsed.note.modelName);
+  assert.deepEqual(after.fields, parsed.note.fields);
+  const forward = before.cards.find((card) => card.ord === 0);
+  const retained = after.cards.find((card) => card.ord === 0);
+  assert.equal(retained.cardId, forward.cardId, "Forward card ID must survive");
+  assert.deepEqual(retained.state, forward.state, "Forward scheduling must survive");
+  assert.deepEqual(retained.reviews, forward.reviews, "Forward review history must survive");
+  const expectedOrdinals = parsed.note.modelName === cloze ? [0, 2] : parsed.note.modelName === reversed ? [0, 1] : [0];
+  assert.deepEqual(after.cards.map((card) => card.ord), expectedOrdinals);
+  for (const card of after.cards.filter((card) => card.ord !== 0)) {
+    assert(!before.cards.some((old) => old.cardId === card.cardId), "Additional cards must be newly generated");
+    assert.equal(card.state[5], 0);
+    assert.equal(card.reviews.length, 0);
+  }
+  assert(after.tags.includes("personal"), "Unmanaged tags must survive conversion");
+  assert(after.tags.includes("synced") && after.tags.includes("file_tag"));
+  assert(after.cards.every((card) => card.deck === "Conversion test"), "Move every generated card to target deck");
+}
+let passed = 0;
+async function test(name, run) { await run(); passed++; console.log(`PASS ${name}`); }
+(async () => {
+  for (const source of [basic, reversed, cloze]) {
+    for (const target of [basic, reversed, cloze]) {
+      if (source === target) continue;
+      await test(`${source} -> ${target}: retain forward ID, scheduling, history; refresh extra cards`, async () => {
+        const before = await call({ kind: "create", model: source });
+        const { manager, parsed, file } = setup(before, target);
+        await manager.requests_1();
+        assert.equal(manager.syncWarningCount, 0, manager._warnSources.join("\n"));
+        const after = await call({ kind: "snapshot", id: before.noteId });
+        verify(before, after, parsed);
+        assert.deepEqual([...file.card_ids].sort(), after.cards.map((card) => card.cardId).sort());
+        assert.equal(manager.getHashes()[file.path], "new-hash");
+      });
+    }
+  }
+  await test("Unchanged type uses field update without conversion RPC", async () => {
+    const before = await call({ kind: "create", model: basic });
+    const { manager } = setup(before, basic);
+    const start = calls.length;
+    await manager.requests_1();
+    assert.equal(manager.syncWarningCount, 0);
+    assert(!calls.slice(start).some((request) => request.method));
+    const after = await call({ kind: "snapshot", id: before.noteId });
+    assert.equal(after.fields.Front, "updated front");
+    assert.deepEqual(after.cards[0].state, before.cards[0].state);
+  });
+  await test("Failed conversion blocks field/deck/tag changes and excludes the file hash; retry succeeds", async () => {
+    const before = await call({ kind: "create", model: reversed });
+    const { manager, file, parsed } = setup(before, cloze);
+    fault = (request) => request.method === "notes.convert";
+    try { await manager.requests_1(); } finally { fault = null; }
+    assert(manager.failedUpdatePaths.has(file.path));
+    assert.equal(manager.getHashes()[file.path], undefined);
+    assert.equal(file.notes_to_edit.length, 0);
+    assert.deepEqual(await call({ kind: "snapshot", id: before.noteId }), before);
+    file.notes_to_edit = [parsed];
+    const retry = new FileManager(manager.app, manager.data, [], manager.file_hashes, []);
+    retry.ownFiles = [file]; retry.files = manager.files;
+    await retry.requests_1();
+    verify(before, await call({ kind: "snapshot", id: before.noteId }), parsed);
+  });
+  await test("Interrupted conversion through Basic resumes while retaining the forward card", async () => {
+    const before = await call({ kind: "create", model: reversed });
+    const { manager, file, parsed } = setup(before, cloze);
+    let conversions = 0;
+    fault = (request) => request.method === "notes.convert" && ++conversions === 2;
+    try { await manager.requests_1(); } finally { fault = null; }
+    const intermediate = await call({ kind: "snapshot", id: before.noteId });
+    assert.equal(intermediate.modelName, basic);
+    assert.equal(intermediate.cards[0].cardId, before.cards[0].cardId);
+    assert(manager.failedUpdatePaths.has(file.path));
+    file.notes_to_edit = [parsed];
+    const retry = new FileManager(manager.app, manager.data, [], {}, []);
+    retry.ownFiles = [file]; retry.files = manager.files;
+    await retry.requests_1();
+    verify(before, await call({ kind: "snapshot", id: before.noteId }), parsed);
+  });
+  await test("Cloze without c1 is rejected before any conversion", async () => {
+    const before = await call({ kind: "create", model: basic });
+    const { manager } = setup(before, cloze, "{{c2::no forward deletion}}");
+    await manager.requests_1();
+    assert(manager.failedUpdatePaths.has("fixture.md"));
+    assert.deepEqual(await call({ kind: "snapshot", id: before.noteId }), before);
+  });
+  await test("Source Cloze without ordinal 0 is rejected without losing history", async () => {
+    const before = await call({ kind: "create", model: cloze, front: "{{c2::only second deletion}}" });
+    const { manager } = setup(before, basic);
+    await manager.requests_1();
+    assert(manager.failedUpdatePaths.has("fixture.md"));
+    assert.deepEqual(await call({ kind: "snapshot", id: before.noteId }), before);
+  });
+  await test("Field update failures after conversion leave the file eligible for retry", async () => {
+    const before = await call({ kind: "create", model: basic });
+    const { manager, file } = setup(before, reversed);
+    fault = (request) => {
+      function corrupt(action) {
+        if (action.action === "updateNoteFields") action.params.note.fields.Unknown = "invalid field";
+        for (const child of action.params?.actions || []) corrupt(child);
+      }
+      if (request.action === "multi") corrupt(request);
+      return false;
+    };
+    try { await manager.requests_1(); } finally { fault = null; }
+    assert(manager.failedUpdatePaths.has(file.path));
+    assert.equal(manager.getHashes()[file.path], undefined);
+    const after = await call({ kind: "snapshot", id: before.noteId });
+    assert.equal(after.cards[0].cardId, before.cards[0].cardId);
+    assert.deepEqual(after.cards[0].state, before.cards[0].state);
+  });
+  await test("Deferred ID resolution also converts types before field updates", async () => {
+    const before = await call({ kind: "create", model: reversed });
+    const { manager, file, parsed } = setup(before, cloze);
+    file.notes_to_edit = []; file.deferred_id_notes = [{ parsed }];
+    manager.missingIdPaths.add(file.path);
+    await manager.requests_1();
+    assert.equal(manager.syncWarningCount, 0, manager._warnSources.join("\n"));
+    verify(before, await call({ kind: "snapshot", id: before.noteId }), parsed);
+    assert.equal(file.deferred_id_notes.length, 0);
+  });
+  await test("Scan Vault parses Markdown types, invalidates failed hashes, and retries unchanged Markdown", async () => {
+    const before = await call({ kind: "create", model: reversed });
+    const content = `START\nCloze\nFront: {{c1::updated}} {{c3::new}}\nComment: updated comment\nBack: updated back\n<!--ID: ${before.noteId}-->\nEND`;
+    const file = { path: "fixture.md" };
+    let saved = 0;
+    const plugin = Object.assign(Object.create(MyPlugin.prototype), {
+      app: { vault: { getName: () => "Test", getAbstractFileByPath: () => null,
+        getMarkdownFiles: () => [file], read: async () => content,
+        modify: async () => { throw new Error("Existing note ID must remain unchanged"); } },
+        metadataCache: { getCache: () => ({}) } },
+      fields_dict: { [basic]: ["Front", "Comment", "Back"], [reversed]: ["Front", "Comment", "Back"],
+        [cloze]: ["Front", "Comment", "Back"] },
+      settings: { CUSTOM_REGEXPS: {}, FILE_LINK_FIELDS: {}, CONTEXT_FIELDS: {}, FOLDER_DECKS: {}, FOLDER_TAGS: {},
+        IGNORED_FILE_GLOBS: [], Defaults: { Deck: "Conversion test", Tag: "Obsidian_to_Anki", "Scan Directory": "",
+          CurlyCloze: true, "CurlyCloze - Highlights to Clozes": true, "ID Comments": true },
+        Syntax: { "Begin Note": "START", "End Note": "END", "Begin Inline Note": "STARTI", "End Inline Note": "ENDI",
+          "Target Deck Line": "TARGET DECK", "File Tags Line": "FILE TAGS", "Delete Note Line": "DEL", "Frozen Fields Line": "FROZEN" } },
+      file_hashes: { [file.path]: "old-hash" }, added_media: [], async saveAllData() { saved++; },
+    });
+    fault = (request) => request.method === "notes.convert";
+    try { await plugin.scanVault(); } finally { fault = null; }
+    assert.equal(saved, 1, "Scan must finish and persist cache invalidation");
+    assert.equal(plugin.file_hashes[file.path], undefined, "Remove the old hash as well as skipping a new one");
+    assert.deepEqual(await call({ kind: "snapshot", id: before.noteId }), before);
+    await plugin.scanVault();
+    assert.equal(saved, 2);
+    assert(plugin.file_hashes[file.path]);
+    const after = await call({ kind: "snapshot", id: before.noteId });
+    assert.equal(after.modelName, cloze);
+    assert.equal(after.cards[0].cardId, before.cards[0].cardId);
+    assert.deepEqual(after.cards[0].state, before.cards[0].state);
+    assert.deepEqual(after.cards[0].reviews, before.cards[0].reviews);
+    assert.deepEqual(after.cards.map((card) => card.ord), [0, 2]);
+  });
+  console.log(`${passed} native Anki integration tests passed; only a temporary collection was used.`);
+})().catch((error) => { console.error(error); process.exitCode = 1; }).finally(() => native.stdin.end());
