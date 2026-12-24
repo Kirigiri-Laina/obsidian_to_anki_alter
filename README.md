@@ -1,10 +1,18 @@
 # Obsidian_to_Anki Alter
 
-基于 Pseudonium 的 [Obsidian_to_Anki 3.6.0](https://github.com/ObsidianToAnki/Obsidian_to_Anki/releases/tag/3.6.0) 的非官方修改版。2026-12-14 整理发布，沿用上游 [GPL v3](LICENSE)。[查看相对上游的核心代码改动](https://github.com/Kirigiri-Laina/obsidian_to_anki_alter/commit/4aa8c8557cacc8ff267342a6c9ece4c75225bf9a)。
+**Obsidian_to_Anki Alter 3.7.0** 将 Markdown 笔记单向同步到 Anki。基于 Pseudonium 的 [Obsidian_to_Anki 3.6.0](https://github.com/ObsidianToAnki/Obsidian_to_Anki/releases/tag/3.6.0)，沿用 [GPL v3](LICENSE)。
+
+[下载 3.7.0 安装包](https://github.com/Kirigiri-Laina/obsidian_to_anki_alter/releases/download/3.7.0/obsidian-to-anki-plugin.zip) · [版本说明](docs/releases/3.7.0.md) · [源码说明](docs/sync.md) · [与上一版比较](https://github.com/Kirigiri-Laina/obsidian_to_anki_alter/compare/3.6.0...3.7.0)
+
+## 直接安装
+
+从 [最新 Release](https://github.com/Kirigiri-Laina/obsidian_to_anki_alter/releases/latest) 下载 `obsidian-to-anki-plugin.zip`。首次使用前备份 Anki 集合和笔记库。关闭 Obsidian，将压缩包中的文件夹解压到笔记库的 `.obsidian/plugins/` 下。重启后在第三方插件中确认版本，启用插件。需要同步时启动 Anki 和 AnkiConnect，在 Obsidian 命令面板运行 **Scan Vault**。
+
+**从 3.6.0 升级时保留 `data.json`。** 备份原插件目录，只替换 `main.js`、`manifest.json` 和 `styles.css`。原有设置、文件哈希、字段字典和媒体缓存可继续使用。本项目沿用上游插件 ID，从社区插件市场更新可能覆盖此修改版。
 
 ## 同步行为
 
-`main` 分支的 3.7.0 先按文件哈希筛选 Markdown，再按 Anki 笔记 ID 比较实际内容。文件没有变化且没有待恢复的新增操作时，扫描跳过解析和 Anki 查询。修改与卡片无关的 YAML 属性时，插件会重新核对该文件，内容一致便只更新本地缓存。
+插件先按文件哈希筛选 Markdown，再按 Anki 笔记 ID 比较实际内容。文件没有变化且没有待恢复的新增操作时，扫描跳过解析和 Anki 查询。修改与卡片无关的 YAML 属性时，插件会重新核对该文件，内容一致便只更新本地缓存。
 
 | Markdown 或 Anki 的状态 | Scan Vault 的处理方式 |
 | --- | --- |
@@ -31,20 +39,24 @@ Markdown 仍支持整块笔记、行内笔记和自定义正则。插件在转�
 
 ### 批处理和中断恢复
 
-每次最多核对 100 条笔记或 100 张卡片。批量写入同时受 100 个子操作和 1 MiB 的 UTF-8 请求大小约束。单个较大的操作单独发送，超过 16 MiB 则报错。扫描时显示进度，同一插件实例只运行一次扫描。详情及各项写入计数见开发者控制台。
+每次最多核对 100 条笔记或 100 张卡片。批量写入同时受 100 个子操作和 1 MiB 的 UTF-8 请求大小约束。单个较大的操作单独发送，超过 16 MiB 则报错。扫描时显示进度，同一插件实例同一时间只执行一次扫描。详情及各项写入计数见开发者控制台。
 
 - 单张卡片解析失败会报告路径与行号，其他可解析的卡片照常处理。同一轮待处理文件若对一个 ID 有冲突的修改或同时要求删除和更新，插件会跳过该 ID。
 - 写入失败的文件不保存成功哈希。重新扫描会查询 Anki 当前内容，跳过已经完成的修改。单独的 `missingId` 表示保留了失效 ID，下一次文件改动或强制重扫时才会重新核对。
 - 新增请求发出前，插件在 `data.json` 的 `settings.syncState.pending` 中记录来源和恢复标识。新笔记的非空字段暂附一段 `<!--otapending…-->` 注释。收到并保存 ID 后，插件移除注释、复查内容，再把 ID 写回 Markdown。若请求响应丢失，下一次扫描按标识查找原笔记。
 - 同步期间若修改了原文，插件会保留编辑内容并推迟写回。出现 `pending-add` 时，请按提示在 Anki 浏览器搜索恢复标识或笔记 ID，核对原文。若已找到对应笔记，可将其 ID 补回正确的卡片后重扫。无法唯一匹配时，该文件会暂停新增，避免误配或重复建卡。处理完待恢复操作前请保留文件路径和 `data.json`。
 
-## 直接安装
+### 如何判断是否需要重扫
 
-要安装当前 `main`，可从 [GitHub Actions](https://github.com/Kirigiri-Laina/obsidian_to_anki_alter/actions/workflows/release.yml) 对应提交的成功构建下载 `plugin` 产物，解压后使用其中的 `obsidian-to-anki-plugin.zip`，也可按下节从源码构建。推送到 `main` 不会自动创建 Release。
+| 提示或现象 | 处理方法 |
+| --- | --- |
+| `missingId` | 在 Anki 浏览器输入 `nid:笔记ID`，并确认当前配置文件。若有意保留已删除笔记的原文，可保留 ID |
+| `parse`、`note-update` | 按路径和行号或 ID 检查语法、字段及类型转换条件，修复后重新扫描 |
+| `write-back`、`pending-add` | 核对原文与新建笔记，保留恢复记录。不要复制无 ID 的卡片反复尝试 |
+| `media`、`delete` | 修复媒体路径或检查删除指令，重扫失败文件。删除成功前应保留原指令 |
+| `Scan Vault failed` | 整次扫描中断。查看控制台中的具体异常，检查 AnkiConnect 连接和本地保存权限，恢复后重扫 |
 
-已发布的版本可从 [最新 Release](https://github.com/Kirigiri-Laina/obsidian_to_anki_alter/releases/latest) 下载 [obsidian-to-anki-plugin.zip](https://github.com/Kirigiri-Laina/obsidian_to_anki_alter/releases/latest/download/obsidian-to-anki-plugin.zip)。关闭 Obsidian，把压缩包里的 `obsidian-to-anki-plugin` 文件夹解压到笔记库的 `.obsidian/plugins/` 下，重启后启用插件。
-
-本项目沿用原插件 ID。升级前请备份原插件目录，保留已有的 `data.json`。从社区插件市场更新可能覆盖此修改版。
+通知最多列出前五条警告，完整记录见控制台。无变更扫描可以在 Anki 离线时结束，因此零变更提示无法证明连接正常。
 
 ## 从源码构建
 
@@ -64,18 +76,13 @@ npm run test:unit
 
 [GitHub Actions](https://github.com/Kirigiri-Laina/obsidian_to_anki_alter/actions/workflows/release.yml) 在推送到 `main`、向 `main` 提交拉取请求或手动运行时构建插件，执行 `npm run test:unit`，并将通过测试的产物保留 14 天。下方的 Anki 原生集成测试依赖本机环境，需单独运行。
 
-发布新版本时，先将 `manifest.json` 的 `version` 更新为新版本号，提交并推送到 `main`。确认构建通过后，在对应提交上创建同名标签。以 `3.6.1` 为例
+发布前更新 `manifest.json` 的版本号和 README，在 `docs/releases/<版本号>.md` 编写对应的公开发布说明。推送到 `main` 并确认构建成功后，在同一提交上创建与清单版本相同的数字标签。以 3.7.0 为例，发布命令为 `git tag 3.7.0` 和 `git push origin 3.7.0`。标签不带 `v` 前缀。
 
-```sh
-git tag 3.6.1
-git push origin 3.6.1
-```
-
-只有推送形如 `3.6.1` 的标签才会触发发布。标签须与清单版本完全一致，不带 `v` 前缀。工作流重新构建、测试并校验文件后，创建公开 Release，附带安装包、三个独立插件文件和 `SHA256SUMS`。
+标签工作流重新构建并测试，核对版本和校验和后，使用该标签对应的说明创建 Release，附带安装包、三个独立插件文件和 `SHA256SUMS`。日常推送到 `main` 只生成 Actions 构建产物。
 
 ## 源码结构
 
-三个文件按原始打包顺序共享作用域。修改 `src/` 后重新构建即可，直接修改生成的 `main.js` 会在下次构建时被覆盖。
+[源码说明](docs/sync.md) 列出扫描入口、转换规则、失败处理和缓存结构。三个文件按原始打包顺序共享作用域。修改 `src/` 后重新构建即可，直接修改生成的 `main.js` 会在下次构建时被覆盖。
 
 | 构建顺序 | 内容 | 来源 |
 | --- | --- | --- |
@@ -106,6 +113,6 @@ git push origin 3.6.1
 npm test -- "/path/to/python" "/path/to/Anki/app_packages" "/path/to/AnkiConnect"
 ```
 
-测试用临时集合执行原生类型转换，模拟 Obsidian 和 HTTP 请求，覆盖六种类型互转、正向卡历史保留、转换中断及扫描重试。测试不访问用户集合，也不验证运行中的 AnkiConnect 服务。
+测试用临时集合执行新增、字段更新和原生类型转换，模拟 Obsidian 和 HTTP 请求，覆盖六种类型互转、正向卡历史保留、转换中断及扫描重试。测试不访问用户集合，也不验证运行中的 AnkiConnect 服务。
 
 在上述命令末尾追加第四个参数，指向本仓库 [3.6.0 发布版](https://github.com/Kirigiri-Laina/obsidian_to_anki_alter/releases/tag/3.6.0) 的 `main.js`，即可运行 [性能对照](tests/benchmark.cjs)。脚本会核对写入次数、修改后的答案和个人标签，并打印各轮计时。第四个参数应使用本分支的历史发布文件，构建脚本缓存的是上游原版。
