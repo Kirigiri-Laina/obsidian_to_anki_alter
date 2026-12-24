@@ -232,57 +232,47 @@ class FormatConverter {
     return text;
   }
   getAndFormatMedias(note_text) {
-    if (!this.file_cache.hasOwnProperty("embeds")) {
-      return note_text;
-    }
-    for (let embed of this.file_cache.embeds) {
-      if (note_text.includes(embed.original)) {
-        this.detectedMedia.add(embed.link);
-        if (AUDIO_EXTS.includes(path$1.extname(embed.link))) {
-          note_text = note_text.replace(
-            new RegExp(escapeRegex(embed.original), "g"),
-            "[sound:" + path$1.basename(embed.link) + "]",
-          );
-        } else if (IMAGE_EXTS.includes(path$1.extname(embed.link))) {
-          note_text = note_text.replace(
-            new RegExp(escapeRegex(embed.original), "g"),
-            '<img src="' +
-              path$1.basename(embed.link) +
-              '" alt="' +
-              embed.displayText +
-              '">',
-          );
-        } else {
-          console.warn("Unsupported extension: ", path$1.extname(embed.link));
-        }
+    if (!this.file_cache.embeds?.length || !note_text.includes("!")) return note_text;
+    this.embeds ??= this.indexLinks(this.file_cache.embeds);
+    for (const embed of this.embeds.values()) {
+      if (!note_text.includes(embed.original)) continue;
+      this.detectedMedia.add(embed.link);
+      const ext = path$1.extname(embed.link);
+      const filename = path$1.basename(embed.link);
+      if (AUDIO_EXTS.includes(ext)) {
+        note_text = note_text.replaceAll(embed.original, () => `[sound:${filename}]`);
+      } else if (IMAGE_EXTS.includes(ext)) {
+        note_text = note_text.replaceAll(embed.original, () => `<img src="${filename}" alt="${embed.displayText}">`);
+      } else {
+        console.warn("Unsupported extension: ", ext);
       }
     }
     return note_text;
   }
-  formatLinks(note_text) {
-    if (!this.file_cache.hasOwnProperty("links")) {
-      return note_text;
+  indexLinks(links) {
+    const byText = new Map();
+    for (const link of links) {
+      if (link.original && !byText.has(link.original)) byText.set(link.original, link);
     }
-    for (let link of this.file_cache.links) {
-      note_text = note_text.replace(
-        new RegExp(escapeRegex(link.original), "g"),
-        '<a href="' +
-          this.getUrlFromLink(link.link) +
-          '">' +
-          link.displayText +
-          "</a>",
-      );
+    return byText;
+  }
+  formatLinks(note_text) {
+    if (!this.file_cache.links?.length || !note_text.includes("[")) return note_text;
+    this.links ??= this.indexLinks(this.file_cache.links);
+    for (const link of this.links.values()) {
+      if (!note_text.includes(link.original)) continue;
+      const html = `<a href="${this.getUrlFromLink(link.link)}">${link.displayText}</a>`;
+      note_text = note_text.replaceAll(link.original, () => html);
     }
     return note_text;
   }
   censor(note_text, regexp, mask) {
-    /*Take note_text and replace every match of regexp with mask, simultaneously adding it to a string array*/
-    const globalRe = ensureGlobalRegExp(regexp);
-    let matches = [];
-    for (let match of note_text.matchAll(globalRe)) {
-      matches.push(match[0]);
-    }
-    return [note_text.replace(globalRe, mask), matches];
+    const matches = [];
+    const masked = note_text.replace(ensureGlobalRegExp(regexp), (match) => {
+      matches.push(match);
+      return mask;
+    });
+    return [masked, matches];
   }
   decensor(note_text, mask, replacements, escape) {
     for (let replacement of replacements) {
@@ -408,17 +398,13 @@ function string_insert(text, position_inserts) {
     position_inserts will look like:
     [(0, "hi"), (3, "hello"), (5, "beep")]*/
   let offset = 0;
-  let sorted_inserts = position_inserts.sort((a, b) => a[0] - b[0]);
-  for (let insertion of sorted_inserts) {
-    let position = insertion[0];
-    let insert_str = insertion[1];
-    text =
-      text.slice(0, position + offset) +
-      insert_str +
-      text.slice(position + offset);
-    offset += insert_str.length;
+  const parts = [];
+  for (const [position, insertion] of position_inserts.sort((a, b) => a[0] - b[0])) {
+    parts.push(text.slice(offset, position), insertion);
+    offset = position;
   }
-  return text;
+  parts.push(text.slice(offset));
+  return parts.join("");
 }
 function spans(pattern, text) {
   /*Return a list of span-tuples for matches of pattern in text.*/
@@ -430,21 +416,21 @@ function spans(pattern, text) {
   }
   return output;
 }
-function contained_in(span, spans) {
-  /*Return whether span is contained in spans (+- 1 leeway)*/
-  return spans.some(
-    (element) => span[0] >= element[0] - 1 && span[1] <= element[1] + 1,
-  );
-}
 function* findignore(pattern, text, ignore_spans) {
-  const globalPattern = ensureGlobalRegExp(pattern);
-  let matches = text.matchAll(globalPattern);
-  for (let match of matches) {
-    if (
-      !contained_in([match.index, match.index + match[0].length], ignore_spans)
-    ) {
-      yield match;
+  // RegExp matches arrive in order. Only the furthest end of an eligible
+  // interval matters for containment. Retain the original one-character margin.
+  const sorted = ignore_spans.slice().sort((a, b) => a[0] - b[0]);
+  let index = 0;
+  let end = -Infinity;
+  for (const match of text.matchAll(ensureGlobalRegExp(pattern))) {
+    while (index < sorted.length && sorted[index][0] <= match.index + 1) {
+      end = Math.max(end, sorted[index++][1]);
     }
+    const matchEnd = match.index + match[0].length;
+    if (matchEnd <= end + 1) continue;
+    const previousCount = ignore_spans.length;
+    yield match;
+    if (ignore_spans.length > previousCount) end = Math.max(end, matchEnd);
   }
 }
 class AbstractFile {
@@ -517,6 +503,7 @@ class AbstractFile {
     this.global_tags = result ? result[1] : "";
   }
   getHash() {
+    if (this.originalHash && this.original_file === this.file) return this.originalHash;
     return md5.Md5.hashStr(this.file);
   }
   scanDeletions() {
@@ -525,34 +512,27 @@ class AbstractFile {
     }
   }
   getContextAtIndex(position) {
-    let result = this.path;
-    let currentContext = [];
-    if (!this.file_cache.hasOwnProperty("headings")) {
-      return result;
+    if (!this.file_cache.headings?.length) return this.path;
+    if (!this.contexts) {
+      const stack = [];
+      this.contexts = this.file_cache.headings.map(({ level, heading, position }) => {
+        while (stack.length && stack[stack.length - 1].level >= level) stack.pop();
+        stack.push({ level, heading });
+        return {
+          offset: position.start.offset,
+          value: [this.path, ...stack.map((item) => item.heading)].join(" > "),
+        };
+      });
     }
-    for (let currentHeading of this.file_cache.headings) {
-      if (position < currentHeading.position.start.offset) {
-        //We've gone past position now with headings, so let's return!
-        break;
-      }
-      let insert_index = 0;
-      for (let contextHeading of currentContext) {
-        if (currentHeading.level > contextHeading.level) {
-          insert_index += 1;
-          continue;
-        }
-        break;
-      }
-      currentContext = currentContext.slice(0, insert_index);
-      currentContext.push(currentHeading);
+    // Separate regex passes may visit the same headings out of order.
+    let low = 0;
+    let high = this.contexts.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (this.contexts[mid].offset <= position) low = mid + 1;
+      else high = mid;
     }
-    let heading_strs = [];
-    for (let contextHeading of currentContext) {
-      heading_strs.push(contextHeading.heading);
-    }
-    let result_arr = [result];
-    result_arr.push(...heading_strs);
-    return result_arr.join(" > ");
+    return low ? this.contexts[low - 1].value : this.path;
   }
   removeEmpties() {
     this.file = this.file.replace(this.data.EMPTY_REGEXP, "");
@@ -651,7 +631,7 @@ class AllFile extends AbstractFile {
     this.setup_frozen_fields_dict();
     this.setup_target_deck();
     this.setup_global_tags();
-    this.add_spans_to_ignore();
+    if (Object.values(this.custom_regexps).some(Boolean)) this.add_spans_to_ignore();
     this.notes_to_add = [];
     this.inline_notes_to_add = [];
     this.regex_notes_to_add = [];

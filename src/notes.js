@@ -1002,7 +1002,7 @@ const AnkiNoteBuilder = {
     context,
     no_note_type,
   }) {
-    let template = JSON.parse(JSON.stringify(data.template));
+    const template = { ...data.template, tags: [...data.template.tags] };
     template["modelName"] = noteType;
     if (no_note_type) {
       return { note: template, identifier: NOTE_TYPE_ERROR };

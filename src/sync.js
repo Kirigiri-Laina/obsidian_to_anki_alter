@@ -354,15 +354,9 @@ class FileManager {
     );
   }
   findFilesThatAreNotIgnored(files, data) {
-    let ignoredFiles = [];
-    ignoredFiles = multimatch(
-      files.map((file) => file.path),
-      data.ignored_file_globs,
-    );
-    let notIgnoredFiles = files.filter(
-      (file) => !ignoredFiles.includes(file.path),
-    );
-    return notIgnoredFiles;
+    if (!data.ignored_file_globs.length) return files;
+    const ignored = new Set(multimatch(files.map((file) => file.path), data.ignored_file_globs));
+    return files.filter((file) => !ignored.has(file.path));
   }
   getFolderPathList(file) {
     let result = [];
@@ -399,73 +393,55 @@ class FileManager {
   }
   dataToFileData(file) {
     const folder_path_list = this.getFolderPathList(file);
-    let result = JSON.parse(JSON.stringify(this.data));
-    delete result.EXISTING_IDS;
-    delete result.existingIdSet;
-    //Lost regexp, so have to get them back
-    result.FROZEN_REGEXP = this.data.FROZEN_REGEXP;
-    result.DECK_REGEXP = this.data.DECK_REGEXP;
-    result.TAG_REGEXP = this.data.TAG_REGEXP;
-    result.NOTE_REGEXP = this.data.NOTE_REGEXP;
-    result.INLINE_REGEXP = this.data.INLINE_REGEXP;
-    result.EMPTY_REGEXP = this.data.EMPTY_REGEXP;
-    result.template.deckName = this.getDefaultDeck(file, folder_path_list);
-    result.template.tags = this.getDefaultTags(file, folder_path_list);
-    result.EXISTING_IDS = this.data.EXISTING_IDS;
-    result.existingIdSet = this.data.existingIdSet;
-    const manager = this;
-    result._syncState = {
-      warn: (detail) => {
-        manager._trackWarn("scan-phase", detail);
+    return {
+      ...this.data,
+      template: {
+        ...this.data.template,
+        deckName: this.getDefaultDeck(file, folder_path_list),
+        tags: this.getDefaultTags(file, folder_path_list),
       },
-      recordMissingId: (filePath) => {
-        manager.missingIdPaths.add(filePath);
+      _syncState: {
+        warn: (detail) => this._trackWarn("scan-phase", detail),
+        recordMissingId: (path) => this.missingIdPaths.add(path),
       },
     };
-    return result;
-  }
-  async genAllFiles() {
-    for (let file of this.files) {
-      const content = await this.app.vault.read(file);
-      const cache = this.app.metadataCache.getCache(file.path);
-      const file_data = this.dataToFileData(file);
-      this.ownFiles.push(
-        new AllFile(
-          content,
-          file.path,
-          this.data.add_file_link ? this.getUrl(file) : "",
-          file_data,
-          cache,
-        ),
-      );
-    }
   }
   async initialiseFiles() {
-    await this.genAllFiles();
-    let files_changed = [];
-    let obfiles_changed = [];
-    for (let index in this.ownFiles) {
-      const i = parseInt(index);
-      let file = this.ownFiles[i];
-      if (
-        !(
-          this.file_hashes.hasOwnProperty(file.path) &&
-          file.getHash() === this.file_hashes[file.path]
-        )
-      ) {
-        //Indicates it's changed or new
-        console.info("Scanning ", file.path, "as it's changed or new.");
+    const changed = [];
+    let lastYield = Date.now();
+    // Keep the vault's order and bound the number of simultaneous disk reads.
+    for (let start = 0; start < this.files.length; start += 8) {
+      const batch = this.files.slice(start, start + 8);
+      const reads = await Promise.allSettled(batch.map(async (file) => this.app.vault.read(file)));
+      for (const [index, file] of batch.entries()) {
         try {
-          file.scanFile();
-          files_changed.push(file);
-          obfiles_changed.push(this.files[i]);
+          const read = reads[index];
+          if (read.status === "rejected") throw read.reason;
+          const content = read.value;
+          const hash = md5.Md5.hashStr(content);
+          if (hash === this.file_hashes[file.path]) continue;
+          const parsed = new AllFile(
+            content,
+            file.path,
+            this.data.add_file_link ? this.getUrl(file) : "",
+            this.dataToFileData(file),
+            this.app.metadataCache.getCache(file.path),
+          );
+          parsed.originalHash = hash;
+          parsed.scanFile();
+          this.ownFiles.push(parsed);
+          changed.push(file);
         } catch (error) {
-          console.error("Failed to scan file", file.path, error);
+          this.failedUpdatePaths.add(file.path);
+          this._trackWarn("scan", `${file.path}: ${error}`);
         }
       }
+      if (Date.now() - lastYield > 32) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        lastYield = Date.now();
+      }
     }
-    this.ownFiles = files_changed;
-    this.files = obfiles_changed;
+    this.files = changed;
   }
   async requests_1() {
     for (const file of this.ownFiles) {
