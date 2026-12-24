@@ -1,19 +1,85 @@
-function difference(setA, setB) {
-  let _difference = new Set(setA);
-  for (let elem of setB) {
-    _difference.delete(elem);
-  }
-  return _difference;
+const { randomUUID: syncUUID } = require("crypto");
+const SYNC_BATCH_SIZE = 100;
+const SYNC_BATCH_BYTES = 1024 * 1024;
+const SYNC_MAX_BYTES = 16 * 1024 * 1024;
+
+function* chunks(items, size = SYNC_BATCH_SIZE) {
+  for (let index = 0; index < items.length; index += size) yield items.slice(index, index + size);
 }
+
+// Budget for the UTF-8 JSON envelope, action commas and every field value.
+// A large individual note can still use the full AnkiConnect request limit.
+function* actionBatches(jobs) {
+  const overhead = Buffer.byteLength(JSON.stringify(multi([])), "utf8");
+  let batch = [];
+  let bytes = overhead;
+  for (const job of jobs) {
+    const size = Buffer.byteLength(JSON.stringify(job.action), "utf8");
+    if (batch.length && (batch.length >= SYNC_BATCH_SIZE || bytes + size + 1 > SYNC_BATCH_BYTES)) {
+      yield batch;
+      batch = [];
+      bytes = overhead;
+    }
+    if (overhead + size > SYNC_MAX_BYTES) {
+      job.fail(new Error("Action exceeds AnkiConnect's 16 MiB request limit"));
+      continue;
+    }
+    bytes += size + (batch.length ? 1 : 0);
+    batch.push(job);
+  }
+  if (batch.length) yield batch;
+}
+
+function checkedList(result, length, action) {
+  if (!Array.isArray(result) || result.length !== length) {
+    throw new Error(`Incomplete ${action} response (expected ${length} items)`);
+  }
+  return result;
+}
+
+function fieldChanges(fields, current) {
+  const changes = {};
+  for (const [name, value] of Object.entries(fields)) {
+    const old = current.fields?.[name];
+    const actual = typeof old === "string" ? old : old?.value;
+    if (typeof actual !== "string" || typeof value !== "string") {
+      throw new Error(`Missing or invalid field "${name}". Regenerate the note type table`);
+    }
+    if (actual !== value && actual.normalize("NFC") !== value.normalize("NFC")) changes[name] = value;
+  }
+  return changes;
+}
+
+function tagMap(tags) {
+  const result = new Map();
+  for (const tag of tags.join(" ").split(/\s+/)) {
+    if (tag) result.set(tag.toLowerCase(), tag);
+  }
+  return result;
+}
+
+function groupBy(items, keyOf) {
+  const groups = new Map();
+  for (const item of items) {
+    const key = keyOf(item);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(item);
+  }
+  return groups;
+}
+
+function syncState(saved = {}) {
+  return { config: saved.config, managed: saved.managed ?? {}, pending: saved.pending ?? {} };
+}
+
 class FileManager {
   app;
   data;
   files;
   ownFiles;
   file_hashes;
-  requests_1_result;
   added_media_set;
-  constructor(app, data, files, file_hashes, added_media) {
+  constructor(app, data, files, file_hashes, added_media, options = {}) {
     this.app = app;
     this.data = data;
     this.files = this.findFilesThatAreNotIgnored(files, data);
@@ -21,38 +87,54 @@ class FileManager {
     this.file_hashes = file_hashes;
     this.added_media_set = new Set(added_media);
     this.syncWarningCount = 0;
-    this.missingIdPaths = new Set();
     this.failedUpdatePaths = new Set();
     this.noteTypeCache = new Map();
     this._warnSources = [];
+    this.state = options.state ?? syncState();
+    this.checkpoint = options.checkpoint ?? (async () => {});
+    this.progress = options.progress ?? (() => {});
+    this.stats = { added: 0, updated: 0, converted: 0, moved: 0, tagged: 0, deleted: 0, media: 0 };
   }
   _trackWarn(tag, extra) {
     this.syncWarningCount++;
     const msg = extra ? `[syncWarn:${tag}] ${extra}` : `[syncWarn:${tag}]`;
     console.warn(msg);
-    this._warnSources.push(msg);
+    if (this._warnSources.length < 5) this._warnSources.push(msg);
   }
-  failNoteUpdate(file, parsed, error) {
+  fail(file, action, message) {
     this.failedUpdatePaths.add(file.path);
-    this._trackWarn("note-update", `${file.path}, note ${parsed.identifier}: ${error}`);
+    this._trackWarn(action, `${file.path}: ${message}`);
   }
-  checkNoteUpdateResults(file, notes, batch) {
-    let results;
-    try {
-      results = unwrapAnkiConnectResult(batch);
-      if (!Array.isArray(results) || results.length !== notes.length) {
-        throw new Error("Incomplete updateNoteFields response");
-      }
-    } catch (error) {
-      for (const parsed of notes) this.failNoteUpdate(file, parsed, error);
-      return;
-    }
-    for (let index = 0; index < notes.length; index++) {
+  failNote(entry, error) {
+    if (entry.failed) return;
+    entry.failed = true;
+    this.fail(entry.file, "note-update", `note ${entry.parsed.identifier}: ${error}`);
+  }
+  async runActions(jobs, hooks = {}) {
+    for (const batch of actionBatches(jobs)) {
+      await hooks.before?.(batch);
+      let results;
       try {
-        readAnkiActionResult(results[index]);
+        const reply = await invoke("multi", { actions: batch.map((job) => job.action) });
+        results = checkedList(reply, batch.length, "multi");
       } catch (error) {
-        this.failNoteUpdate(file, notes[index], error);
+        for (const job of batch) job.fail(error, true);
+        // A lost reply may follow a successful write. Never blindly repeat an add.
+        await hooks.after?.(batch);
+        throw error;
       }
+      for (const [index, job] of batch.entries()) {
+        const response = results[index];
+        try {
+          const result = parse(response);
+          if (result === false) throw new Error(`${job.action.action} failed`);
+          if (job.done) job.done(result);
+          else if (result != null && result !== true) throw new Error(`Invalid ${job.action.action} result`);
+        } catch (error) {
+          job.fail(error, response?.error == null);
+        }
+      }
+      await hooks.after?.(batch);
     }
   }
   async getNoteType(name) {
@@ -63,6 +145,10 @@ class FileManager {
     return this.noteTypeCache.get(name);
   }
   async convertNoteType(parsed, current) {
+    const payload = updateNoteFields(parsed.identifier, parsed.note.fields);
+    if (Buffer.byteLength(JSON.stringify(payload), "utf8") > SYNC_MAX_BYTES) {
+      throw new Error("Target fields exceed the request limit. Conversion skipped");
+    }
     let source = await this.getNoteType(current.modelName);
     const target = await this.getNoteType(parsed.note.modelName);
     const fields = parsed.note.fields;
@@ -82,9 +168,13 @@ class FileManager {
         throw new Error("Preserving the forward card requires a c1 deletion in the target Cloze question");
       }
     }
-    const cards = await invoke("cardsInfo", { cards: current.cards });
+    const cards = [];
+    for (const ids of chunks(current.cards)) {
+      const info = await invoke("cardsInfo", { cards: ids, fields: ["cardId", "ord"] });
+      cards.push(...checkedList(info, ids.length, "cardsInfo"));
+    }
     const forward = cards.find((card) => card.ord === 0);
-    if (!forward) {
+    if (!forward || !current.cards.includes(forward.cardId)) {
       throw new Error("No forward card (ordinal 0 / c1) exists; automatic conversion was skipped");
     }
     const stages = [];
@@ -117,233 +207,20 @@ class FileManager {
       });
       source = next;
     }
-    // Fill fields before fetching card IDs: new cloze numbers can generate cards.
-    // Native conversion leaves tags unchanged; requests_2 applies managed tags.
-    await invoke("updateNoteFields", { note: { id: parsed.identifier, fields } });
-    const [updated] = await invoke("notesInfo", { notes: [parsed.identifier] });
-    if (updated?.modelName !== target.name || !updated.cards?.includes(forward.cardId)) {
+    // New cloze numbers can generate cards. Read back the result once.
+    const result = await invoke(payload.action, payload.params);
+    if (result != null && result !== true) throw new Error("Conversion field update failed");
+    const [updated] = checkedList(await invoke("notesInfo", { notes: [parsed.identifier] }), 1, "notesInfo");
+    if (updated?.noteId !== current.noteId || updated.modelName !== target.name ||
+        !updated.cards?.includes(forward.cardId) || !Array.isArray(updated.tags)) {
       throw new Error("Note-type conversion did not retain the original forward card");
     }
+    if (Object.keys(fieldChanges(fields, updated)).length) {
+      throw new Error("Anki did not retain the converted fields");
+    }
     console.info(`Converted note ${parsed.identifier}: ${current.modelName} -> ${target.name}; retained forward card ${forward.cardId}`);
-  }
-  async prepareNoteTypeUpdates(file, notes) {
-    if (!notes.length) return [];
-    let info;
-    try {
-      info = await invoke("notesInfo", { notes: notes.map((parsed) => parsed.identifier) });
-      if (!Array.isArray(info) || info.length !== notes.length) {
-        throw new Error("Incomplete notesInfo response before note-type updates");
-      }
-    } catch (error) {
-      for (const parsed of notes) this.failNoteUpdate(file, parsed, error);
-      return [];
-    }
-    const ready = [];
-    for (let index = 0; index < notes.length; index++) {
-      const parsed = notes[index];
-      try {
-        const current = unwrapAnkiConnectResult(info[index]);
-        if (String(current?.noteId) !== String(parsed.identifier) ||
-            !current.modelName || !Array.isArray(current.cards)) {
-          throw new Error("Missing or mismatched Anki note before update");
-        }
-        if (current.modelName !== parsed.note.modelName) {
-          await this.convertNoteType(parsed, current);
-        }
-        ready.push(parsed);
-      } catch (error) {
-        this.failNoteUpdate(file, parsed, error);
-      }
-    }
-    return ready;
-  }
-  mergeNewIdsIntoExisting() {
-    if (!this.data.existingIdSet) {
-      this.data.existingIdSet = buildExistingIdSet(this.data.EXISTING_IDS);
-    }
-    for (let file of this.ownFiles) {
-      for (let id of file.note_ids || []) {
-        if (id != null && !Number.isNaN(Number(id))) {
-          const numId = Number(id);
-          const idStr = String(numId);
-          if (!this.data.existingIdSet.has(idStr)) {
-            this.data.existingIdSet.add(idStr);
-            this.data.EXISTING_IDS.push(numId);
-          }
-        }
-      }
-    }
-  }
-  async applyDeferredIdResolutions() {
-    let updateActions = [];
-    const resolvedByFile = [];
-    for (let file of this.ownFiles) {
-      let resolved = [];
-      for (let entry of file.deferred_id_notes || []) {
-        if (isExistingAnkiNote(entry.parsed.identifier, this.data)) {
-          resolved.push(entry.parsed);
-        }
-      }
-      if (!resolved.length) {
-        continue;
-      }
-      resolved = await this.prepareNoteTypeUpdates(file, resolved);
-      if (!resolved.length) continue;
-      for (let parsed of resolved) {
-        file.notes_to_edit.push(parsed);
-        updateActions.push(
-          updateNoteFields(parsed.identifier, parsed.note.fields),
-        );
-      }
-      resolvedByFile.push({ file, resolved });
-      file.deferred_id_notes = (file.deferred_id_notes || []).filter(
-        (entry) => !resolved.includes(entry.parsed),
-      );
-    }
-    if (!updateActions.length) {
-      return;
-    }
-    console.info(
-      "Applying deferred updates for notes whose IDs were added earlier in this scan...",
-    );
-    try {
-      const updateResults = await invoke("multi", { actions: updateActions });
-      let offset = 0;
-      for (const { file, resolved } of resolvedByFile) {
-        this.checkNoteUpdateResults(file, resolved,
-          Array.isArray(updateResults) ? updateResults.slice(offset, offset + resolved.length) : null);
-        offset += resolved.length;
-      }
-    } catch (error) {
-      console.error("Deferred updateNoteFields failed:", error);
-      for (const { file, resolved } of resolvedByFile) {
-        for (const parsed of resolved) this.failNoteUpdate(file, parsed, error);
-      }
-      return;
-    }
-    const infoActions = resolvedByFile.map(({ resolved }) =>
-      notesInfo(resolved.map((parsed) => parsed.identifier)),
-    );
-    try {
-      const infoResults = await invoke("multi", { actions: infoActions });
-      for (let j = 0; j < infoResults.length; j++) {
-        const file = resolvedByFile[j].file;
-        if (!file.card_ids) {
-          file.card_ids = [];
-        }
-        const infoList = unwrapMultiBatch(
-          infoResults[j],
-          `deferred notesInfo (${file.path})`,
-        );
-        if (!Array.isArray(infoList)) {
-          if (infoList != null) {
-            console.warn(
-              "Unexpected deferred notesInfo response for",
-              file.path,
-              infoList,
-            );
-            this._trackWarn("deferred-notesInfo-unexpected", file.path);
-          }
-          continue;
-        }
-        for (let note_response of infoList) {
-          const info = extractNoteInfoEntry(note_response);
-          if (info.error) {
-            console.warn(
-              "Deferred notesInfo error in",
-              file.path,
-              info.error,
-            );
-            this._trackWarn("deferred-notesInfo-error", file.path);
-            continue;
-          }
-          if (info.entry && Array.isArray(info.entry.cards)) {
-            file.card_ids.push(...info.entry.cards);
-          } else if (info.missingCards) {
-            console.warn(
-              "Deferred notesInfo missing cards in",
-              file.path,
-              info.entry,
-            );
-            this._trackWarn("deferred-notesInfo-missingCards", file.path);
-          }
-        }
-      }
-      for (let { file } of resolvedByFile) {
-        this.missingIdPaths.delete(file.path);
-      }
-    } catch (error) {
-      console.error("Deferred notesInfo failed:", error);
-      this._trackWarn("deferred-notesInfo-fail", String(error));
-    }
-  }
-  async enrichCardIdsFromNewNotes() {
-    let actions = [];
-    let fileIndexes = [];
-    for (let i = 0; i < this.ownFiles.length; i++) {
-      const file = this.ownFiles[i];
-      const newIds = (file.note_ids || []).filter(
-        (id) => id != null && !Number.isNaN(Number(id)),
-      );
-      if (newIds.length) {
-        actions.push(notesInfo(newIds));
-        fileIndexes.push(i);
-      }
-    }
-    if (!actions.length) {
-      return;
-    }
-    let results;
-    try {
-      results = await invoke("multi", { actions });
-    } catch (error) {
-      console.error("notesInfo for new notes failed:", error);
-      this._trackWarn("enrichNew-invoke-fail", String(error));
-      return;
-    }
-    for (let j = 0; j < results.length; j++) {
-      const file = this.ownFiles[fileIndexes[j]];
-      const infoList = unwrapMultiBatch(
-        results[j],
-        `notesInfo for new notes (${file.path})`,
-      );
-      if (!Array.isArray(infoList)) {
-        if (infoList != null) {
-          console.warn(
-            "Unexpected notesInfo response for new notes in",
-            file.path,
-            infoList,
-          );
-          this._trackWarn("enrichNew-unexpected", file.path);
-        }
-        continue;
-      }
-      if (!file.card_ids) {
-        file.card_ids = [];
-      }
-      for (let note_response of infoList) {
-        const info = extractNoteInfoEntry(note_response);
-        if (info.error) {
-          console.warn(
-            "notesInfo error for a new note in",
-            file.path,
-            info.error,
-          );
-          this._trackWarn("enrichNew-notesInfo-error", `${file.path}: ${info.error}`);
-          continue;
-        }
-        if (info.entry && Array.isArray(info.entry.cards)) {
-          file.card_ids.push(...info.entry.cards);
-        } else if (info.missingCards) {
-          console.warn(
-            "notesInfo missing cards for a new note in",
-            file.path,
-            info.entry,
-          );
-          this._trackWarn("enrichNew-missingCards", file.path);
-        }
-      }
-    }
+    this.stats.converted++;
+    return updated;
   }
   getUrl(file) {
     return (
@@ -401,8 +278,10 @@ class FileManager {
         tags: this.getDefaultTags(file, folder_path_list),
       },
       _syncState: {
-        warn: (detail) => this._trackWarn("scan-phase", detail),
-        recordMissingId: (path) => this.missingIdPaths.add(path),
+        parseError: (message) => {
+          this.failedUpdatePaths.add(file.path);
+          this._trackWarn("parse", message);
+        },
       },
     };
   }
@@ -419,7 +298,7 @@ class FileManager {
           if (read.status === "rejected") throw read.reason;
           const content = read.value;
           const hash = md5.Md5.hashStr(content);
-          if (hash === this.file_hashes[file.path]) continue;
+          if (hash === this.file_hashes[file.path] && !this.state.pending[file.path]) continue;
           const parsed = new AllFile(
             content,
             file.path,
@@ -427,6 +306,7 @@ class FileManager {
             this.dataToFileData(file),
             this.app.metadataCache.getCache(file.path),
           );
+          parsed.sourceFile = file;
           parsed.originalHash = hash;
           parsed.scanFile();
           this.ownFiles.push(parsed);
@@ -437,304 +317,462 @@ class FileManager {
         }
       }
       if (Date.now() - lastYield > 32) {
+        this.progress(`Checked ${start + batch.length}/${this.files.length} Markdown files`);
         await new Promise((resolve) => setTimeout(resolve, 0));
         lastYield = Date.now();
       }
     }
     this.files = changed;
   }
-  async requests_1() {
-    for (const file of this.ownFiles) {
-      file.notes_to_edit = await this.prepareNoteTypeUpdates(file, file.notes_to_edit);
-    }
-    let requests = [];
-    let temp = [];
-    console.info("Requesting addition of new deck into Anki...");
-    for (let file of this.ownFiles) {
-      temp.push(file.getCreateDecks());
-    }
-    requests.push(multi(temp));
-    temp = [];
-    console.info("Requesting addition of notes into Anki...");
-    for (let file of this.ownFiles) {
-      temp.push(file.getAddNotes());
-    }
-    requests.push(multi(temp));
-    temp = [];
-    console.info("Requesting card IDs of notes to be edited...");
-    for (let file of this.ownFiles) {
-      temp.push(file.getNoteInfo());
-    }
-    requests.push(multi(temp));
-    temp = [];
-    console.info("Requesting tag list...");
-    requests.push(getTags());
-    console.info("Requesting update of fields of existing notes");
-    for (let file of this.ownFiles) {
-      temp.push(file.getUpdateFields());
-    }
-    requests.push(multi(temp));
-    temp = [];
-    console.info("Requesting deletion of notes..");
-    for (let file of this.ownFiles) {
-      temp.push(file.getDeleteNotes());
-    }
-    requests.push(multi(temp));
-    temp = [];
-    console.info("Requesting addition of media...");
-    for (let file of this.ownFiles) {
-      const mediaLinks = difference(
-        file.formatter.detectedMedia,
-        this.added_media_set,
-      );
-      for (let mediaLink of mediaLinks) {
-        console.log("Adding media file: ", mediaLink);
-        const dataFile = this.app.metadataCache.getFirstLinkpathDest(
-          mediaLink,
-          file.path,
-        );
-        if (!dataFile) {
-          console.warn("Couldn't locate media file ", mediaLink);
-        } else {
-          // Located successfully, so treat as if we've added the media
-          this.added_media_set.add(mediaLink);
-          const realPath = this.app.vault.adapter.getFullPath(dataFile.path);
-          temp.push(storeMediaFileByPath(path$1.basename(mediaLink), realPath));
-        }
-      }
-    }
-    requests.push(multi(temp));
-    temp = [];
+  async fetchNotes(entries, { first = false } = {}) {
+    if (!entries.length) return;
+    const ids = entries.map((entry) => entry.parsed.identifier);
+    let info;
     try {
-      const multiResult = await invoke("multi", { actions: requests });
-      this.requests_1_result = multiResult.slice(1);
+      info = checkedList(await invoke("notesInfo", { notes: ids }), ids.length, "notesInfo");
     } catch (error) {
-      throw new Error(`requests_1 AnkiConnect multi failed: ${error}`);
+      for (const entry of entries) this.failNote(entry, error);
+      return;
     }
-    await this.parse_requests_1();
-  }
-  async parse_requests_1() {
-    const response = this.requests_1_result;
-    if (!Array.isArray(response) || response.length < 5) {
-      throw new Error(
-        "Incomplete Anki batch response after requests_1 (missing addNote/notesInfo/getTags/update/delete results)",
-      );
-    }
-    const mediaBatch = response[5];
-    if (
-      mediaBatch &&
-      mediaBatch.result &&
-      mediaBatch.result.length >= 1 &&
-      mediaBatch.result[0].error != null
-    ) {
-      new obsidian.Notice(
-        "Please update AnkiConnect! The way the script has added media files has changed.",
-      );
-      console.warn(
-        "Please update AnkiConnect! The way the script has added media files has changed.",
-      );
-    }
-    let note_ids_array_by_file = unwrapMultiBatch(
-      response[0],
-      "addNote batch",
-    );
-    if (!Array.isArray(note_ids_array_by_file)) {
-      note_ids_array_by_file = [];
-    }
-    let note_info_array_by_file = unwrapMultiBatch(
-      response[1],
-      "notesInfo batch",
-    );
-    if (!Array.isArray(note_info_array_by_file)) {
-      note_info_array_by_file = [];
-    }
-    let tag_list = unwrapMultiBatch(response[2], "getTags");
-    if (!Array.isArray(tag_list)) {
-      tag_list = [];
-    }
-    const update_results = unwrapMultiBatch(
-      response[3],
-      "updateNoteFields batch",
-    );
-    for (let index = 0; index < this.ownFiles.length; index++) {
-      const file = this.ownFiles[index];
-      this.checkNoteUpdateResults(file, file.notes_to_edit, update_results?.[index]);
-    }
-    const delete_results = unwrapMultiBatch(
-      response[4],
-      "deleteNotes batch",
-    );
-    {
-      const n = reportAnkiMultiBatchErrors(delete_results, "deleteNotes", this.ownFiles);
-      if (n > 0) this._trackWarn("deleteNotes-batch", `${n} errors`);
-      this.syncWarningCount += n;
-    }
-    for (let index in note_ids_array_by_file) {
-      let i = parseInt(index);
-      let file = this.ownFiles[i];
-      if (!file) {
-        console.warn(
-          "addNote result index",
-          i,
-          "has no matching scanned file; skipping",
-        );
-        this._trackWarn("addNote-noFile", `index ${i}`);
-        continue;
-      }
-      let file_response = unwrapMultiBatch(
-        note_ids_array_by_file[i],
-        `addNote results (${file.path})`,
-      );
-      if (!Array.isArray(file_response)) {
-        file_response = [];
-      }
-      file.note_ids = new Array(file.all_notes_to_add.length).fill(null);
-      for (let actionIndex in file_response) {
-        let idx = parseInt(actionIndex);
-        let addResponse = file_response[actionIndex];
-        try {
-          const noteId = readAnkiActionResult(addResponse);
-          if (noteId != null && !Number.isNaN(Number(noteId))) {
-            file.note_ids[idx] = Number(noteId);
-          }
-        } catch (error) {
-          console.warn(
-            "Failed to add note",
-            file.all_notes_to_add[idx],
-            "in file",
-            file.path,
-            "due to error",
-            error,
-          );
-          this._trackWarn("addNote-fail", `${file.path}: ${error}`);
-        }
-      }
-    }
-    this.mergeNewIdsIntoExisting();
-    for (let index in note_info_array_by_file) {
-      let i = parseInt(index);
-      let file = this.ownFiles[i];
-      if (!file) {
-        console.warn(
-          "notesInfo result index",
-          i,
-          "has no matching scanned file; skipping",
-        );
-        continue;
-      }
-      let file_response = unwrapMultiBatch(
-        note_info_array_by_file[i],
-        `notesInfo (${file.path})`,
-      );
-      if (!Array.isArray(file_response)) {
-        file_response = [];
-      }
-      let temp = [];
-      for (let note_response of file_response) {
-        const info = extractNoteInfoEntry(note_response);
-        if (info.error) {
-          console.warn(
-            "notesInfo error for a note in file",
-            file.path,
-            info.error,
-          );
-          this._trackWarn("notesInfo-error", `${file.path}: ${info.error}`);
+    for (const [index, entry] of entries.entries()) {
+      try {
+        const current = unwrapAnkiConnectResult(info[index]);
+        if (first && current && !Array.isArray(current) && typeof current === "object" &&
+            Object.keys(current).length === 0) {
+          entry.missing = true;
           continue;
         }
-        if (info.entry && Array.isArray(info.entry.cards)) {
-          temp.push(...info.entry.cards);
-        } else if (info.missingCards) {
-          console.warn(
-            "notesInfo missing cards for a note in file",
-            file.path,
-            info.entry,
-          );
-          this._trackWarn("notesInfo-missingCards", file.path);
+        if (String(current?.noteId) !== String(ids[index]) || !current.modelName ||
+            !Array.isArray(current.cards) || !current.cards.every(Number.isSafeInteger) ||
+            !Array.isArray(current.tags) || !current.fields) {
+          throw new Error("Missing or mismatched Anki note");
         }
-      }
-      file.card_ids = temp;
-    }
-    await this.applyDeferredIdResolutions();
-    await this.enrichCardIdsFromNewNotes();
-    for (let index in this.ownFiles) {
-      let i = parseInt(index);
-      let ownFile = this.ownFiles[i];
-      let obFile = this.files[i];
-      ownFile.tags = tag_list;
-      try {
-        ownFile.writeIDs();
-        ownFile.removeEmpties();
-        if (ownFile.file !== ownFile.original_file) {
-          await this.app.vault.modify(obFile, ownFile.file);
-        }
+        entry.current = current;
       } catch (error) {
-        console.error("Failed to write IDs for file", ownFile.path, error);
+        this.failNote(entry, error);
       }
     }
-    await this.requests_2();
   }
-  getHashes() {
-    let result = {};
-    for (let file of this.ownFiles) {
-      if (this.failedUpdatePaths.has(file.path)) continue;
-      result[file.path] = file.getHash();
-    }
-    return result;
-  }
-  async requests_2() {
-    const steps = [];
-    let temp = [];
-    console.info("Requesting cards to be moved to target deck...");
-    for (let file of this.ownFiles) {
-      if (file.card_ids?.length) {
-        temp.push(file.getChangeDecks());
-      }
-    }
-    if (temp.length) {
-      steps.push({ label: "changeDeck", request: multi(temp) });
-    }
-    temp = [];
-    console.info("Requesting tags to be replaced...");
-    for (let file of this.ownFiles) {
-      let rem = file.getClearTags();
-      if (rem.params.actions.length) {
-        temp.push(rem);
-      }
-    }
-    if (temp.length) {
-      steps.push({ label: "removeTags", request: multi(temp) });
-    }
-    temp = [];
-    for (let file of this.ownFiles) {
-      const addTagsReq = file.getAddTags();
-      if (addTagsReq.params.actions.length) {
-        temp.push(addTagsReq);
-      }
-    }
-    if (temp.length) {
-      steps.push({ label: "addTags", request: multi(temp) });
-    }
-    if (steps.length) {
+  async syncFields(batch) {
+    const actions = [];
+    for (const entry of batch) {
+      if (entry.failed || entry.missing) continue;
+      const { parsed, current } = entry;
       try {
-        const results = await invoke("multi", {
-          actions: steps.map((step) => step.request),
-        });
-        if (Array.isArray(results)) {
-          for (let i = 0; i < results.length; i++) {
-            const n = reportAnkiMultiBatchErrors(
-              results[i],
-              steps[i].label,
-              this.ownFiles,
-            );
-            if (n > 0) this._trackWarn(`requests2-${steps[i].label}`, `${n} errors`);
-            this.syncWarningCount += n;
+        if (entry.created) {
+          const marker = `<!--${entry.token}-->`;
+          const changes = fieldChanges(parsed.note.fields, current);
+          if (parsed.note.modelName !== current.modelName ||
+              Object.entries(changes).some(([key, value]) =>
+                current.fields[key].value.normalize("NFC") !== value.normalize("NFC") + marker)) {
+            throw new Error("Pending note changed in Anki. Check its contents before linking the ID");
           }
         }
+        if (parsed.note.modelName !== current.modelName) {
+          entry.current = await this.convertNoteType(parsed, current);
+          continue;
+        }
+        const fields = fieldChanges(parsed.note.fields, current);
+        if (Object.keys(fields).length) {
+          actions.push({
+            action: updateNoteFields(parsed.identifier, fields),
+            done: (result) => {
+              if (result != null && result !== true) throw new Error("Invalid updateNoteFields result");
+              entry.refresh = true;
+              if (!entry.created) this.stats.updated++;
+            },
+            fail: (error) => this.failNote(entry, error),
+          });
+        }
       } catch (error) {
-        throw new Error(`requests_2 AnkiConnect multi failed: ${error}`);
+        this.failNote(entry, error);
       }
     }
-    console.info("All done!");
+    await this.runActions(actions);
+    // An optional reverse template or new cloze number can generate an extra card.
+    const changed = batch.filter((entry) => entry.refresh);
+    await this.fetchNotes(changed);
+    for (const entry of changed) {
+      if (entry.failed) continue;
+      try {
+        if (entry.current.modelName !== entry.parsed.note.modelName ||
+            Object.keys(fieldChanges(entry.parsed.note.fields, entry.current)).length) {
+          throw new Error("Anki did not retain the updated fields");
+        }
+      } catch (error) {
+        this.failNote(entry, error);
+      }
+    }
+  }
+  async syncDecks(entries) {
+    const cards = entries.flatMap((entry) =>
+      entry.current.cards.map((id) => ({ id, entry })));
+    for (const group of chunks(cards)) {
+      const locations = new Map();
+      try {
+        const decks = await invoke("getDecks", { cards: group.map(({ id }) => id) });
+        for (const [deck, ids] of Object.entries(decks)) {
+          if (!Array.isArray(ids)) throw new Error("Invalid getDecks result");
+          for (const id of ids) locations.set(id, deck);
+        }
+      } catch (error) {
+        for (const { entry } of group) this.failNote(entry, error);
+        continue;
+      }
+      const moves = [];
+      for (const card of group) {
+        const { id, entry } = card;
+        if (!locations.has(id)) this.failNote(entry, `Unknown deck for card ${id}`);
+        else if (locations.get(id) !== entry.file.target_deck) moves.push(card);
+      }
+      const jobs = [];
+      const eligible = moves.filter(({ entry }) => !entry.failed);
+      for (const [deck, matches] of groupBy(eligible, (card) => card.entry.file.target_deck)) {
+        jobs.push({
+          action: changeDeck(matches.map(({ id }) => id), deck),
+          done: (result) => {
+            if (result != null && result !== true) throw new Error("Invalid changeDeck result");
+            this.stats.moved += matches.length;
+          },
+          fail: (error) => matches.forEach(({ entry }) => this.failNote(entry, error)),
+        });
+      }
+      await this.runActions(jobs);
+    }
+  }
+  async syncTags(entries) {
+    for (const entry of entries) {
+      const { parsed, current, file } = entry;
+      const wanted = tagMap([managedTagsForNote(file, parsed)]);
+      const actual = tagMap(current.tags);
+      const previous = tagMap([this.state.managed[parsed.identifier] || ""]);
+      entry.add = [...wanted].filter(([tag]) => !actual.has(tag)).map(([, spelling]) => spelling);
+      // Only claim tags the plugin added or already owned. A pre-existing
+      // personal tag that happens to match a file tag stays personal.
+      entry.keep = [...wanted].filter(([tag]) => previous.has(tag) || !actual.has(tag) || entry.created)
+        .map(([, spelling]) => spelling);
+      entry.remove = [...actual].filter(([tag]) => previous.has(tag) && !wanted.has(tag))
+        .map(([, spelling]) => spelling);
+    }
+    for (const [key, makeRequest] of [["add", addTags], ["remove", removeTags]]) {
+      const eligible = entries.filter((entry) => !entry.failed && entry[key].length);
+      const jobs = [];
+      for (const [tags, group] of groupBy(eligible, (entry) => entry[key].sort().join(" "))) {
+        jobs.push({
+          action: makeRequest(group.map((entry) => entry.parsed.identifier), tags),
+          done: (result) => {
+            if (result != null && result !== true) throw new Error("Invalid tag update result");
+            if (key === "add") {
+              for (const { parsed, keep, remove } of group) {
+                // If removal fails, the next scan still knows which old tags to retire.
+                this.state.managed[parsed.identifier] = [...keep, ...remove].join(" ");
+              }
+            }
+          },
+          fail: (error) => group.forEach((entry) => this.failNote(entry, error)),
+        });
+      }
+      await this.runActions(jobs);
+    }
+    for (const entry of entries) {
+      if (entry.failed) continue;
+      const id = entry.parsed.identifier;
+      if (entry.keep.length) this.state.managed[id] = entry.keep.join(" ");
+      else delete this.state.managed[id];
+      if (entry.add.length || entry.remove.length) this.stats.tagged++;
+    }
+  }
+  async syncEntries(entries) {
+    let processed = 0;
+    for (const batch of chunks(entries)) {
+      await this.fetchNotes(batch, { first: true });
+      await this.syncFields(batch);
+      const valid = batch.filter((entry) => !entry.failed && !entry.missing);
+      await this.syncDecks(valid);
+      await this.syncTags(valid.filter((entry) => !entry.failed));
+      for (const entry of batch) {
+        if (!entry.failed && !entry.missing) entry.file.card_ids.push(...entry.current.cards);
+        // Release remote HTML before fetching the next batch.
+        delete entry.current;
+        delete entry.add;
+        delete entry.remove;
+        delete entry.keep;
+      }
+      processed += batch.length;
+      this.progress(`Checked ${processed}/${entries.length} notes`);
+    }
+  }
+  async syncMedia() {
+    const pending = new Map();
+    for (const file of this.ownFiles) {
+      for (const link of file.formatter.detectedMedia) {
+        if (this.added_media_set.has(link)) continue;
+        if (!pending.has(link)) pending.set(link, []);
+        pending.get(link).push(file);
+      }
+    }
+    const jobs = [];
+    for (const [link, files] of pending) {
+      const fail = (error) => files.forEach((file) => this.fail(file, "media", `${link}: ${error}`));
+      try {
+        const source = this.app.metadataCache.getFirstLinkpathDest(link, files[0].path);
+        if (!source) throw new Error("Media file not found");
+        const path = this.app.vault.adapter.getFullPath(source.path);
+        const filename = path$1.basename(link);
+        jobs.push({
+          action: storeMediaFileByPath(filename, path),
+          done: (name) => {
+            if (name !== filename) throw new Error("Anki did not confirm the requested filename");
+            this.added_media_set.add(link);
+            this.stats.media++;
+          },
+          fail,
+        });
+      } catch (error) {
+        fail(error);
+      }
+    }
+    await this.runActions(jobs);
+  }
+  async syncDeletions() {
+    const jobs = [];
+    for (const file of this.ownFiles) {
+      file.deleted = new Set();
+      if (!file.notes_to_delete.length) continue;
+      try {
+        const source = file.sourceFile;
+        if (source && (file.path !== source.path || await this.app.vault.read(source) !== file.original_file)) {
+          throw new Error("Markdown changed before deletion. Kept the note for the next scan");
+        }
+      } catch (error) {
+        this.fail(file, "delete", error);
+        continue;
+      }
+      for (const id of new Set(file.notes_to_delete)) {
+        jobs.push({
+          action: deleteNotes([id]),
+          done: (result) => {
+            if (result != null && result !== true) throw new Error("Invalid deletion result");
+            file.deleted.add(id);
+            delete this.state.managed[id];
+            this.stats.deleted++;
+          },
+          fail: (error) => this.fail(file, "delete", `note ${id}: ${error}`),
+        });
+      }
+    }
+    await this.runActions(jobs);
+  }
+  async recoverAdditions(file) {
+    const pending = this.state.pending[file.path] ?? [];
+    const additions = file.all_notes_to_add;
+    file.note_ids = new Array(additions.length).fill(null);
+    const slots = new Map();
+    const existing = pending.length ? new Set(file.notes_to_edit.map((parsed) => parsed.identifier)) : null;
+    const hashes = additions.map((note) => md5.Md5.hashStr(JSON.stringify(note)));
+    const unresolved = [];
+    for (const record of pending) {
+      if (record.id && existing.has(record.id)) continue;
+      if (!record.id) {
+        // A transport interruption has no reliable negative acknowledgement.
+        // Match only our own marker, never arbitrary duplicate note content.
+        const found = await invoke("findNotes", { query: record.token });
+        if (!Array.isArray(found) || found.length !== 1 || !Number.isSafeInteger(found[0])) {
+          this.fail(file, "pending-add", `Check the pending creation in Anki using ${record.token}`);
+          file.blockAdditions = true;
+          unresolved.push(record);
+          continue;
+        }
+        record.id = found[0];
+        if (existing.has(record.id)) continue;
+      }
+      let index = record.index;
+      if (record.source !== file.originalHash || hashes[index] !== record.hash || slots.has(index)) {
+        const candidates = hashes.flatMap((hash, i) => hash === record.hash && !slots.has(i) ? [i] : []);
+        if (candidates.length !== 1) {
+          this.fail(file, "pending-add", `Check Anki note ${record.id} before inserting its ID into changed Markdown`);
+          file.blockAdditions = true;
+          unresolved.push(record);
+          continue;
+        }
+        index = candidates[0];
+      }
+      record.index = index;
+      record.source = file.originalHash;
+      slots.set(index, record);
+    }
+    const remaining = [...unresolved, ...slots.values()];
+    if (remaining.length) this.state.pending[file.path] = remaining;
+    else delete this.state.pending[file.path];
+    file.slots = slots;
+    file.addHashes = hashes;
+  }
+  async syncAdditions() {
+    const jobs = [];
+    for (const file of this.ownFiles) {
+      await this.recoverAdditions(file);
+      if (file.blockAdditions) continue;
+      for (const [index, note] of file.all_notes_to_add.entries()) {
+        if (file.slots.has(index)) continue;
+        // A per-note tag would leave an unused entry in Anki's tag registry.
+        // Only annotate a nonempty field so an empty question stays empty.
+        const field = Object.keys(note.fields).find((key) => note.fields[key].trim());
+        if (!field) {
+          this.fail(file, "addNote", `addition ${index + 1}: empty fields`);
+          continue;
+        }
+        const token = "otapending" + syncUUID().replaceAll("-", "");
+        const fields = { ...note.fields, [field]: note.fields[field] + `<!--${token}-->` };
+        const record = { token, index, hash: file.addHashes[index], source: file.originalHash };
+        jobs.push({
+          file, record,
+          action: addNote({ ...note, fields }),
+          done: (id) => {
+            if (!Number.isSafeInteger(id) || id <= 0) throw new Error("Missing addNote ID");
+            record.id = id;
+            file.slots.set(index, record);
+            this.stats.added++;
+          },
+          fail: (error, uncertain) => {
+            if (!uncertain) this.forgetPending(file, record);
+            this.fail(file, "addNote", `addition ${index + 1}: ${error}`);
+          },
+        });
+      }
+    }
+    const decks = groupBy(jobs, (job) => job.action.params.note.deckName);
+    const failed = new Set();
+    await this.runActions(Array.from(decks, ([deck, group]) => ({
+      action: createDeck(deck),
+      done: (id) => {
+        if (!Number.isSafeInteger(id) || id <= 0) throw new Error("Invalid createDeck result");
+      },
+      fail: (error) => {
+        failed.add(deck);
+        for (const file of new Set(group.map((job) => job.file))) this.fail(file, "createDeck", error);
+      },
+    })));
+    await this.runActions(jobs.filter((job) => !failed.has(job.action.params.note.deckName)), {
+      before: async (batch) => {
+        for (const job of batch) (this.state.pending[job.file.path] ??= []).push(job.record);
+        try {
+          await this.checkpoint();
+        } catch (error) {
+          for (const job of batch) this.forgetPending(job.file, job.record);
+          throw error;
+        }
+      },
+      after: async () => {
+        await this.checkpoint();
+        this.progress(`Added ${this.stats.added}/${jobs.length} notes`);
+      },
+    });
+    const created = [];
+    for (const file of this.ownFiles) {
+      for (const [index, record] of file.slots) {
+        const parsed = { identifier: record.id, note: file.all_notes_to_add[index] };
+        created.push({ file, parsed, token: record.token, created: true, index });
+      }
+    }
+    if (created.length) {
+      // Persist recovered IDs before removing their temporary markers.
+      await this.checkpoint();
+      await this.syncEntries(created);
+      for (const entry of created) {
+        if (entry.missing) this.failNote(entry, "New note no longer exists in Anki");
+        if (!entry.failed) entry.file.note_ids[entry.index] = entry.parsed.identifier;
+      }
+    }
+    return new Set(created.map((entry) => entry.parsed.identifier));
+  }
+  forgetPending(file, record) {
+    const records = this.state.pending[file.path];
+    if (!records) return;
+    const remaining = records.filter((item) => item !== record);
+    if (remaining.length) this.state.pending[file.path] = remaining;
+    else delete this.state.pending[file.path];
+  }
+  async writeBack(file, obFile) {
+    try {
+      if (file.note_ids.some(Boolean)) file.writeIDs();
+      if (file.deleted.size) file.removeEmpties(file.deleted);
+      if (file.file === file.original_file) return;
+      const apply = (content) => {
+        if (obFile.path !== file.path || content !== file.original_file) {
+          throw new Error("Markdown changed during sync. Original text preserved, retrying next scan");
+        }
+        return file.file;
+      };
+      const vault = this.app.vault;
+      if (vault.process) await vault.process(obFile, apply);
+      else await vault.modify(obFile, apply(await vault.read(obFile)));
+      const records = this.state.pending[file.path];
+      if (records) {
+        const linked = new Set(file.note_ids.filter(Boolean));
+        const remaining = records.filter((record) => !linked.has(record.id));
+        if (remaining.length) this.state.pending[file.path] = remaining;
+        else delete this.state.pending[file.path];
+      }
+    } catch (error) {
+      this.fail(file, "write-back", error);
+    }
+  }
+  checkConflicts(entries) {
+    const byId = groupBy(entries, (entry) => entry.parsed.identifier);
+    const deleted = new Set(this.ownFiles.flatMap((file) => file.notes_to_delete));
+    for (const [id, group] of byId) {
+      if (!deleted.has(id) && group.length === 1) continue;
+      if (!deleted.has(id)) {
+        const targets = new Set(group.map(({ parsed, file }) =>
+          JSON.stringify([parsed.note, file.global_tags, file.target_deck])));
+        if (targets.size === 1) continue;
+      }
+      for (const entry of group) this.failNote(entry, "Conflicting Markdown instructions for this note ID");
+    }
+    for (const file of this.ownFiles) {
+      file.notes_to_delete = file.notes_to_delete.filter((id) => {
+        if (!byId.has(id)) return true;
+        this.fail(file, "delete", `Note ${id} also has an update. Kept both the note and its delete marker`);
+        return false;
+      });
+    }
+  }
+  async syncFiles() {
+    const entries = [];
+    for (const file of this.ownFiles) {
+      file.card_ids = [];
+      for (const parsed of file.notes_to_edit) entries.push({ file, parsed });
+      for (const { parsed } of file.deferred_id_notes ?? []) entries.push({ file, parsed });
+      file.deferred_id_notes = [];
+    }
+    this.checkConflicts(entries);
+    await this.syncMedia();
+    await this.syncEntries(entries.filter((entry) => !entry.failed));
+    const created = await this.syncAdditions();
+    const deferred = entries.filter((entry) => entry.missing && created.has(entry.parsed.identifier));
+    for (const entry of deferred) entry.missing = false;
+    if (deferred.length) await this.syncEntries(deferred);
+    for (const file of this.ownFiles) file.notes_to_edit = [];
+    for (const { file, parsed, failed, missing } of entries) {
+      if (failed) continue;
+      if (missing) {
+        const line = parsed.offset == null ? "" : ":" + file.original_file.slice(0, parsed.offset).split("\n").length;
+        this._trackWarn("missingId", `${file.path}${line}: ${parsed.identifier} missing in Anki, skipped`);
+      } else {
+        file.notes_to_edit.push(parsed);
+      }
+    }
+    await this.syncDeletions();
+    for (const [index, file] of this.ownFiles.entries()) await this.writeBack(file, this.files[index]);
+  }
+  getHashes() {
+    const hashes = {};
+    for (const file of this.ownFiles) {
+      if (!this.failedUpdatePaths.has(file.path) && !this.state.pending[file.path]) {
+        hashes[file.path] = file.getHash();
+      }
+    }
+    return hashes;
   }
 }
 
@@ -780,17 +818,13 @@ class MyPlugin extends obsidian.Plugin {
     this.fields_dict = await this.generateFieldsDict();
     for (let note_type of this.note_types) {
       settings["CUSTOM_REGEXPS"][note_type] = "";
-      const field_names = await invoke("modelFieldNames", {
-        modelName: note_type,
-      });
-      this.fields_dict[note_type] = field_names;
-      settings["FILE_LINK_FIELDS"][note_type] = field_names[0];
+      settings.FILE_LINK_FIELDS[note_type] = this.fields_dict[note_type][0];
     }
     return settings;
   }
-  async generateFieldsDict() {
+  async generateFieldsDict(types = this.note_types) {
     let fields_dict = {};
-    for (let note_type of this.note_types) {
+    for (let note_type of types) {
       const field_names = await invoke("modelFieldNames", {
         modelName: note_type,
       });
@@ -798,68 +832,41 @@ class MyPlugin extends obsidian.Plugin {
     }
     return fields_dict;
   }
-  async saveDefault() {
-    const default_sets = await this.getDefaultSettings();
-    this.saveData({
-      settings: default_sets,
-      "Added Media": [],
-      "File Hashes": {},
-      fields_dict: {},
-    });
-  }
   async loadSettings() {
-    let current_data = await this.loadData();
-    if (current_data == null || Object.keys(current_data).length != 4) {
-      new obsidian.Notice(
-        "Need to connect to Anki generate default settings...",
-      );
-      const default_sets = await this.getDefaultSettings();
-      this.saveData({
-        settings: default_sets,
-        "Added Media": [],
-        "File Hashes": {},
-        fields_dict: {},
-      });
-      new obsidian.Notice("Default settings successfully generated!");
-      return default_sets;
-    } else {
-      return current_data.settings;
+    const saved = await this.loadData();
+    if (saved?.settings) {
+      const { syncState: state, ...settings } = saved.settings;
+      this.syncState = syncState(state);
+      this.fields_dict = saved.fields_dict ?? {};
+      this.file_hashes = saved["File Hashes"] ?? {};
+      this.added_media = saved["Added Media"] ?? [];
+      return settings;
     }
-  }
-  async loadAddedMedia() {
-    let current_data = await this.loadData();
-    if (current_data == null) {
-      await this.saveDefault();
-      return [];
-    } else {
-      return current_data["Added Media"];
-    }
-  }
-  async loadFileHashes() {
-    let current_data = await this.loadData();
-    if (current_data == null) {
-      await this.saveDefault();
-      return {};
-    } else {
-      return current_data["File Hashes"];
-    }
-  }
-  async loadFieldsDict() {
-    let current_data = await this.loadData();
-    if (current_data == null) {
-      await this.saveDefault();
-      const fields_dict = await this.generateFieldsDict();
-      return fields_dict;
-    }
-    return current_data.fields_dict;
+    if (saved && Object.keys(saved).length) throw new Error("Missing settings in data.json");
+    this.syncState = syncState();
+    this.file_hashes = {};
+    this.added_media = [];
+    this.settings = await this.getDefaultSettings();
+    await this.saveAllData();
+    return this.settings;
   }
   async saveAllData() {
-    this.saveData({
-      settings: this.settings,
+    // The previous release expects exactly four top-level keys in data.json.
+    const save = async () => this.saveData({
+      settings: { ...this.settings, syncState: this.syncState },
       "Added Media": this.added_media,
       "File Hashes": this.file_hashes,
       fields_dict: this.fields_dict,
     });
+    const saving = (this.saving ?? Promise.resolve()).then(save);
+    this.saving = saving.catch((error) => console.error("Failed to save plugin settings", error));
+    await saving;
+    this.needsSave = false;
+  }
+  configHash() {
+    const { Defaults, IGNORED_FILE_GLOBS, ...rules } = this.settings;
+    const { "Scan Directory": directory, "Scheduling Interval": interval, ...defaults } = Defaults;
+    return md5.Md5.hashStr(JSON.stringify([rules, defaults, this.fields_dict, this.app.vault.getName()]));
   }
   regenerateSettingsRegexps() {
     let regexp_section = this.settings["CUSTOM_REGEXPS"];
@@ -903,97 +910,76 @@ class MyPlugin extends obsidian.Plugin {
     return allTFiles;
   }
   async scanVault() {
-    new obsidian.Notice("Scanning vault, check console for details...");
-    console.info("Checking connection to Anki...");
-    try {
-      await invoke("modelNames");
-    } catch (e) {
-      console.error("Anki connection failed:", e);
-      new obsidian.Notice(
-        "Error, couldn't connect to Anki! Check console for error message.",
-      );
+    if (this.scanning) {
+      new obsidian.Notice("Anki scan already in progress.");
       return;
     }
-    new obsidian.Notice(
-      "Successfully connected to Anki! This could take a few minutes - please don't close Anki until the plugin is finished",
-    );
+    this.scanning = true;
+    let notice;
     try {
-      const data = await settingToData(
-        this.app,
-        this.settings,
-        this.fields_dict,
-      );
-      const scanDir = this.app.vault.getAbstractFileByPath(
-        this.settings.Defaults["Scan Directory"],
-      );
-      let manager = null;
-      if (scanDir !== null) {
-        let markdownFiles = [];
-        if (scanDir instanceof obsidian.TFolder) {
-          console.info("Using custom scan directory: " + scanDir.path);
-          markdownFiles = this.getAllTFilesInFolder(scanDir);
-        } else {
-          new obsidian.Notice(
-            "Error: incorrect path for scan directory " +
-              this.settings.Defaults["Scan Directory"],
-          );
-          return;
-        }
-        manager = new FileManager(
-          this.app,
-          data,
-          markdownFiles,
-          this.file_hashes,
-          this.added_media,
-        );
+      notice = new obsidian.Notice("Scanning Markdown for changes…", 0);
+      const directory = this.settings.Defaults["Scan Directory"];
+      let files;
+      if (directory) {
+        const folder = this.app.vault.getAbstractFileByPath(directory);
+        if (!(folder instanceof obsidian.TFolder)) throw new Error(`Invalid scan directory: ${directory}`);
+        files = this.getAllTFilesInFolder(folder).filter((file) => file.extension === "md");
       } else {
-        manager = new FileManager(
-          this.app,
-          data,
-          this.app.vault.getMarkdownFiles(),
-          this.file_hashes,
-          this.added_media,
-        );
+        files = this.app.vault.getMarkdownFiles();
       }
+      const state = (this.syncState ??= syncState());
+      const config = this.configHash();
+      const changedConfig = state.config !== config;
+      // Adopt existing caches on upgrade. Later changes to rendering or
+      // mapping rules must also invalidate hashes of currently ignored files.
+      if (state.config && state.config !== config) this.file_hashes = {};
+      state.config = config;
+      const settings = JSON.parse(JSON.stringify(this.settings));
+      const data = await settingToData(this.app, settings, this.fields_dict);
+      const manager = new FileManager(this.app, data, files, this.file_hashes, this.added_media, {
+        state,
+        checkpoint: () => this.saveAllData(),
+        progress: (text) => notice.setMessage?.(text),
+      });
       await manager.initialiseFiles();
-      if (manager.ownFiles.length === 0) {
-        console.info("No changed files to sync.");
-      } else {
-        await manager.requests_1();
+      for (const path of manager.failedUpdatePaths) delete this.file_hashes[path];
+      for (const file of manager.ownFiles) delete this.file_hashes[file.path];
+      try {
+        if (manager.ownFiles.length) {
+          notice.setMessage?.(`Syncing ${manager.ownFiles.length} changed files…`);
+          await manager.syncFiles();
+        }
+        if (this.configHash() === config && manager.file_hashes === this.file_hashes) {
+          Object.assign(this.file_hashes, manager.getHashes());
+        }
+      } finally {
+        if (manager.ownFiles.length || manager.failedUpdatePaths.size || changedConfig || this.needsSave) {
+          this.added_media = Array.from(manager.added_media_set);
+          try {
+            await this.saveAllData();
+          } catch (error) {
+            for (const file of manager.ownFiles) delete this.file_hashes[file.path];
+            this.needsSave = true;
+            throw error;
+          }
+        }
       }
-      this.added_media = Array.from(manager.added_media_set);
-      const hashes = manager.getHashes();
-      for (const path of manager.failedUpdatePaths) {
-        delete this.file_hashes[path];
-      }
-      for (let key in hashes) {
-        this.file_hashes[key] = hashes[key];
-      }
-      if (manager.missingIdPaths.size > 0) {
-        console.info(
-          "Some IDs were unknown at scan start. New IDs are now in EXISTING_IDS; re-scan these files if another file added them in this run:",
-          [...manager.missingIdPaths],
-        );
-      }
-      if (manager.syncWarningCount > 0) {
-        const sources = manager._warnSources.length
-          ? "\nSources: " + manager._warnSources.join("; ")
-          : "";
-        console.warn("syncWarning summary:", manager._warnSources);
+      console.info("Anki sync complete", manager.stats);
+      if (manager.syncWarningCount) {
+        const sources = manager._warnSources.join("\n");
         new obsidian.Notice(
-          `Scan finished with ${manager.syncWarningCount} warning(s). Files with failed note updates will be retried on the next scan.${sources}`,
+          `Scan finished with ${manager.syncWarningCount} warning(s). ` +
+          `${manager.failedUpdatePaths.size} file(s) will retry. Missing IDs are skipped.\n${sources}`,
         );
       } else {
-        new obsidian.Notice(
-          "All done! Saving file hashes and added media now...",
-        );
+        new obsidian.Notice(`Anki sync complete. ${manager.ownFiles.length} changed file(s).`);
       }
-      await this.saveAllData();
-    } catch (e) {
-      console.error("Scan Vault failed:", e);
-      new obsidian.Notice(
-        "Scan Vault failed. Check the console for the error and file path.",
-      );
+    } catch (error) {
+      console.error("Scan Vault failed", error);
+      new obsidian.Notice(`Scan Vault failed. ${error}`);
+    } finally {
+      this.scanning = false;
+      notice?.hide?.();
     }
   }
   async onload() {
@@ -1002,13 +988,11 @@ class MyPlugin extends obsidian.Plugin {
     try {
       this.settings = await this.loadSettings();
     } catch (e) {
-      new obsidian.Notice(
-        "Couldn't connect to Anki! Check console for error message.",
-      );
+      console.error("Failed to load Obsidian_to_Anki settings", e);
+      new obsidian.Notice(`Failed to load Obsidian_to_Anki settings. ${e}`);
       return;
     }
     this.note_types = Object.keys(this.settings["CUSTOM_REGEXPS"]);
-    this.fields_dict = await this.loadFieldsDict();
     if (Object.keys(this.fields_dict).length == 0) {
       new obsidian.Notice(
         "Need to connect to Anki to generate fields dictionary...",
@@ -1023,8 +1007,6 @@ class MyPlugin extends obsidian.Plugin {
         return;
       }
     }
-    this.added_media = await this.loadAddedMedia();
-    this.file_hashes = await this.loadFileHashes();
     this.addSettingTab(new SettingsTab(this.app, this));
     this.addRibbonIcon("anki", "Obsidian_to_Anki - Scan Vault", async () => {
       await this.scanVault();
@@ -1039,7 +1021,7 @@ class MyPlugin extends obsidian.Plugin {
   }
   async onunload() {
     console.log("Saving settings for Obsidian_to_Anki...");
-    this.saveAllData();
+    if (this.settings) await this.saveAllData();
     console.log("unloading Obsidian_to_Anki...");
   }
 }

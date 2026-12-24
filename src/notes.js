@@ -7,23 +7,13 @@ const ANKI_PORT = 8765;
 function invoke(action, params = {}) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.addEventListener("error", () => reject("failed to issue request"));
+    xhr.timeout = 120000;
+    xhr.addEventListener("error", () => reject(new Error(`${action}: AnkiConnect connection failed`)));
+    xhr.addEventListener("timeout", () => reject(new Error(`${action}: AnkiConnect timed out`)));
+    xhr.addEventListener("abort", () => reject(new Error(`${action}: AnkiConnect request aborted`)));
     xhr.addEventListener("load", () => {
       try {
-        const response = JSON.parse(xhr.responseText);
-        if (Object.getOwnPropertyNames(response).length != 2) {
-          throw "response has an unexpected number of fields";
-        }
-        if (!response.hasOwnProperty("error")) {
-          throw "response is missing required error field";
-        }
-        if (!response.hasOwnProperty("result")) {
-          throw "response is missing required result field";
-        }
-        if (response.error) {
-          throw response.error;
-        }
-        resolve(response.result);
+        resolve(parse(JSON.parse(xhr.responseText)));
       } catch (e) {
         reject(e);
       }
@@ -43,7 +33,7 @@ function parse(response) {
   if (!response.hasOwnProperty("result")) {
     throw "response is missing required result field";
   }
-  if (response.error) {
+  if (response.error != null) {
     throw response.error;
   }
   return response.result;
@@ -51,6 +41,9 @@ function parse(response) {
 function invokeAnkiRpc(method, params) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
+    xhr.timeout = 120000;
+    xhr.addEventListener("timeout", () => reject(new Error(`${method}: AnkiConnect timed out`)));
+    xhr.addEventListener("abort", () => reject(new Error(`${method}: AnkiConnect request aborted`)));
     xhr.addEventListener("error", () => reject(new Error("AnkiConnect RPC connection failed")));
     xhr.addEventListener("load", () => {
       try {
@@ -95,11 +88,6 @@ function updateNoteFields(id, fields) {
     },
   });
 }
-function notesInfo(note_ids) {
-  return request("notesInfo", {
-    notes: note_ids,
-  });
-}
 function changeDeck(card_ids, deck) {
   return request("changeDeck", {
     cards: card_ids,
@@ -117,9 +105,6 @@ function addTags(note_ids, tags) {
     notes: note_ids,
     tags: tags,
   });
-}
-function getTags() {
-  return request("getTags");
 }
 function storeMediaFileByPath(filename, path) {
   return request("storeMediaFile", {
@@ -174,22 +159,11 @@ class SettingsTab extends obsidian.PluginSettingTab {
     let link_field = new obsidian.Setting(row_cells[2]).addDropdown(
       async (dropdown) => {
         if (!plugin.fields_dict[note_type]) {
-          plugin.fields_dict = await plugin.loadFieldsDict();
-          if (
-            Object.keys(plugin.fields_dict).length != plugin.note_types.length
-          ) {
-            new obsidian.Notice(
-              "Need to connect to Anki to generate fields dictionary...",
-            );
-            try {
-              plugin.fields_dict = await plugin.generateFieldsDict();
-              new obsidian.Notice("Fields dictionary successfully generated!");
-            } catch (e) {
-              new obsidian.Notice(
-                "Couldn't connect to Anki! Check console for error message.",
-              );
-              return;
-            }
+          try {
+            plugin.fields_dict = await plugin.generateFieldsDict();
+          } catch (error) {
+            new obsidian.Notice(`Unable to load fields. ${error}`);
+            return;
           }
         }
         const field_names = plugin.fields_dict[note_type];
@@ -484,28 +458,11 @@ class SettingsTab extends obsidian.PluginSettingTab {
               "Need to connect to Anki to update note types...",
             );
             try {
-              plugin.note_types = await invoke("modelNames");
+              const types = await invoke("modelNames");
+              const fields = await plugin.generateFieldsDict(types);
+              plugin.note_types = types;
+              plugin.fields_dict = fields;
               plugin.regenerateSettingsRegexps();
-              plugin.fields_dict = await plugin.loadFieldsDict();
-              if (
-                Object.keys(plugin.fields_dict).length !=
-                plugin.note_types.length
-              ) {
-                new obsidian.Notice(
-                  "Need to connect to Anki to generate fields dictionary...",
-                );
-                try {
-                  plugin.fields_dict = await plugin.generateFieldsDict();
-                  new obsidian.Notice(
-                    "Fields dictionary successfully generated!",
-                  );
-                } catch (e) {
-                  new obsidian.Notice(
-                    "Couldn't connect to Anki! Check console for error message.",
-                  );
-                  return;
-                }
-              }
               await plugin.saveAllData();
               this.setup_display();
               new obsidian.Notice("Note types updated!");
@@ -519,7 +476,7 @@ class SettingsTab extends obsidian.PluginSettingTab {
     new obsidian.Setting(action_buttons)
       .setName("Clear Media Cache")
       .setDesc(
-        `Clear the cached list of media filenames that have been added to Anki.
+        `Clear uploaded filenames and file hashes so unchanged Markdown can re-upload media on the next scan.
 
 			The plugin will skip over adding a media file if it's added a file with the same name before, so clear this if e.g. you've updated the media file with the same name.`,
       )
@@ -528,7 +485,9 @@ class SettingsTab extends obsidian.PluginSettingTab {
           .setButtonText("Clear")
           .setClass("mod-cta")
           .onClick(async () => {
+            if (plugin.scanning) return new obsidian.Notice("Wait for the current scan before clearing caches.");
             plugin.added_media = [];
+            plugin.file_hashes = {};
             await plugin.saveAllData();
             new obsidian.Notice("Media Cache cleared successfully!");
           });
@@ -545,6 +504,7 @@ class SettingsTab extends obsidian.PluginSettingTab {
           .setButtonText("Clear")
           .setClass("mod-cta")
           .onClick(async () => {
+            if (plugin.scanning) return new obsidian.Notice("Wait for the current scan before clearing caches.");
             plugin.file_hashes = {};
             await plugin.saveAllData();
             new obsidian.Notice("File Hash Cache cleared successfully!");
@@ -627,7 +587,7 @@ Input must be the note text.
 Does NOT deal with finding the note in the file.*/
 const TAG_PREFIX = "Tags: ";
 const TAG_SEP = " ";
-const ID_REGEXP_STR = String.raw`\n{0,3}(?:<!--)?(?:ID: (\d+).*)`;
+const ID_REGEXP_STR = String.raw`(?:\r?\n){0,3}(?:<!--)?(?:ID: (\d+).*)`;
 const TRAILING_NOTE_ID_REGEXP =
   /^\s*(?:DEL\s*\n{0,3})?(?:<!--)?ID:\s*(\d+)/;
 const TAG_REGEXP_STR = String.raw`(Tags: .*)`;
@@ -683,8 +643,8 @@ function assembleRawMdFieldsFromGroups(matchGroups, fieldNames) {
   return fields;
 }
 const ANKI_CLOZE_REGEXP = /{{c\d+::[\s\S]+?}}/;
-const CLOZE_ERROR = 42;
-const NOTE_TYPE_ERROR = 69;
+const CLOZE_ERROR = Symbol("missing cloze");
+const NOTE_TYPE_ERROR = Symbol("unknown note type");
 function has_clozes(text) {
   /*Checks whether text actually has cloze deletions.*/
   return ANKI_CLOZE_REGEXP.test(text);
@@ -725,157 +685,17 @@ function managedTagsForNote(file, parsed) {
   ]);
   return [...tagSet].join(" ");
 }
-function buildExistingIdSet(ids) {
-  const set = new Set();
-  for (let id of ids || []) {
-    if (id != null && !Number.isNaN(Number(id))) {
-      set.add(String(id));
-    }
-  }
-  return set;
-}
 function peekTrailingNoteId(fileText, position) {
   const match = fileText.slice(position).match(TRAILING_NOTE_ID_REGEXP);
-  return match ? parseInt(match[1], 10) : null;
+  return match ? Number(match[1]) : null;
 }
-function hasDelMarkerAfterMatch(fileText, position) {
-  return /^\s*DEL\s*(?:\n|$)/m.test(fileText.slice(position));
+function hasDelMarkerAfterMatch(fileText, position, marker = "DEL") {
+  const suffix = fileText.slice(position).trimStart();
+  return Boolean(marker) && suffix.startsWith(marker) && /^(?:\s|<!--ID:|ID:|$)/.test(suffix.slice(marker.length));
 }
-function readAnkiActionResult(response) {
-  if (response == null) {
-    return null;
-  }
-  if (typeof response === "number" || typeof response === "boolean") {
-    return response;
-  }
-  if (typeof response === "string") {
-    throw response;
-  }
-  if (
-    typeof response === "object" &&
-    !Array.isArray(response) &&
-    Object.prototype.hasOwnProperty.call(response, "error")
-  ) {
-    return parse(response);
-  }
+function unwrapAnkiConnectResult(response) {
+  if (response && typeof response === "object" && "error" in response) return parse(response);
   return response;
-}
-function unwrapMultiBatch(batch, label) {
-  if (batch == null) {
-    return null;
-  }
-  if (Array.isArray(batch)) {
-    return batch;
-  }
-  try {
-    return parse(batch);
-  } catch (error) {
-    if (batch.error != null) {
-      console.warn(label, batch.error);
-      return null;
-    }
-    return batch.result ?? null;
-  }
-}
-function isAnkiConnectWrapper(value) {
-  return (
-    value != null &&
-    typeof value === "object" &&
-    !Array.isArray(value) &&
-    Object.prototype.hasOwnProperty.call(value, "error") &&
-    Object.prototype.hasOwnProperty.call(value, "result")
-  );
-}
-function unwrapAnkiConnectResult(result) {
-  if (isAnkiConnectWrapper(result)) {
-    if (result.error != null) {
-      throw result.error;
-    }
-    return unwrapAnkiConnectResult(result.result);
-  }
-  return result;
-}
-function extractNoteInfoEntry(noteResponse) {
-  let entry = noteResponse;
-  try {
-    entry = unwrapAnkiConnectResult(entry);
-  } catch (error) {
-    return { error };
-  }
-  if (entry && Array.isArray(entry.cards)) {
-    return { entry };
-  }
-  return { entry, missingCards: entry != null };
-}
-function reportAnkiActionErrors(result, context) {
-  let errorCount = 0;
-  try {
-    result = unwrapAnkiConnectResult(result);
-  } catch (error) {
-    console.warn(context, error);
-    return 1;
-  }
-  if (result == null) {
-    return 0;
-  }
-  if (typeof result === "number" || typeof result === "boolean") {
-    return 0;
-  }
-  if (typeof result === "string") {
-    if (result.length === 0) {
-      return 0;
-    }
-    console.warn(context, result);
-    return 1;
-  }
-  if (Array.isArray(result)) {
-    for (let i = 0; i < result.length; i++) {
-      errorCount += reportAnkiActionErrors(result[i], `${context} [${i}]`);
-    }
-    return errorCount;
-  }
-  if (typeof result === "object" && result.noteId != null) {
-    return 0;
-  }
-  return 0;
-}
-function reportAnkiMultiBatchErrors(batchResults, label, ownFiles) {
-  try {
-    batchResults = unwrapAnkiConnectResult(batchResults);
-  } catch (error) {
-    console.warn(label, error);
-    return 1;
-  }
-  if (!Array.isArray(batchResults)) {
-    if (batchResults != null) {
-      console.warn(label, "unexpected response shape", batchResults);
-      return 1;
-    }
-    return 0;
-  }
-  let errorCount = 0;
-  for (let fileIndex = 0; fileIndex < batchResults.length; fileIndex++) {
-    const filePath = ownFiles[fileIndex]?.path ?? `index ${fileIndex}`;
-    errorCount += reportAnkiActionErrors(
-      batchResults[fileIndex],
-      `${label} (${filePath})`,
-    );
-  }
-  return errorCount;
-}
-function recordFileScanWarning(data, filePath, missingId = false) {
-  if (data._syncState) {
-    data._syncState.warn(missingId ? `missingId in ${filePath}` : `noteType/other in ${filePath}`);
-    if (missingId && data._syncState.recordMissingId && filePath) {
-      data._syncState.recordMissingId(filePath);
-    }
-  }
-}
-function deferUnresolvedIdNote(file, parsed) {
-  if (!file.deferred_id_notes) {
-    file.deferred_id_notes = [];
-  }
-  file.deferred_id_notes.push({ parsed });
 }
 function ensureGlobalRegExp(regexp) {
   return regexp.global
@@ -884,27 +704,6 @@ function ensureGlobalRegExp(regexp) {
         regexp.source,
         regexp.flags.includes("g") ? regexp.flags : regexp.flags + "g",
       );
-}
-function isExistingAnkiNote(identifier, dataOrIds) {
-  if (
-    identifier == null ||
-    identifier === CLOZE_ERROR ||
-    identifier === NOTE_TYPE_ERROR ||
-    Number.isNaN(Number(identifier))
-  ) {
-    return false;
-  }
-  const id = String(identifier);
-  if (dataOrIds instanceof Set) {
-    return dataOrIds.has(id);
-  }
-  if (dataOrIds && dataOrIds.existingIdSet instanceof Set) {
-    return dataOrIds.existingIdSet.has(id);
-  }
-  const ids = Array.isArray(dataOrIds)
-    ? dataOrIds
-    : dataOrIds?.EXISTING_IDS || [];
-  return ids.some((existing) => String(existing) === id);
 }
 class AbstractNote {
   text;
@@ -1013,7 +812,7 @@ const AnkiNoteBuilder = {
       formatter.format_note_with_url(
         template,
         url,
-        file_link_fields[noteType],
+        file_link_fields?.[noteType] || data.fields_dict[noteType][0],
       );
     }
     if (Object.keys(frozen_fields_dict).length) {
@@ -1022,6 +821,7 @@ const AnkiNoteBuilder = {
     if (context) {
       const context_field = data.context_fields[noteType];
       if (context_field) {
+        if (!(context_field in template.fields)) throw new Error(`Unknown context field "${context_field}"`);
         template["fields"][context_field] += context;
       }
     }
@@ -1043,7 +843,7 @@ class Note extends AbstractNote {
     }
   }
   getTags() {
-    if (this.split_text[this.split_text.length - 1].startsWith(TAG_PREFIX)) {
+    if (this.split_text[this.split_text.length - 1]?.startsWith(TAG_PREFIX)) {
       return this.split_text.pop().slice(TAG_PREFIX.length).split(TAG_SEP);
     } else {
       return [];
@@ -1109,6 +909,7 @@ class InlineNote extends AbstractNote {
   }
   getNoteType() {
     const result = this.text.match(InlineNote.TYPE_REGEXP);
+    if (!result?.[1]) throw new Error("Inline note requires [Note Type]");
     this.text = this.text.slice(result.index + result[0].length);
     return result[1];
   }
@@ -1225,9 +1026,9 @@ async function settingToData(app, settings, fields_dict) {
   result.fields_dict = fields_dict;
   result.custom_regexps = settings.CUSTOM_REGEXPS;
   result.file_link_fields = settings.FILE_LINK_FIELDS;
-  result.context_fields = settings.CONTEXT_FIELDS;
-  result.folder_decks = settings.FOLDER_DECKS;
-  result.folder_tags = settings.FOLDER_TAGS;
+  result.context_fields = settings.CONTEXT_FIELDS ?? {};
+  result.folder_decks = settings.FOLDER_DECKS ?? {};
+  result.folder_tags = settings.FOLDER_TAGS ?? {};
   result.template = {
     deckName: settings.Defaults.Deck,
     modelName: "",
@@ -1239,30 +1040,30 @@ async function settingToData(app, settings, fields_dict) {
     },
     tags: [settings.Defaults.Tag],
   };
-  result.EXISTING_IDS = await invoke("findNotes", { query: "" });
-  result.existingIdSet = buildExistingIdSet(result.EXISTING_IDS);
+  result.delete_marker = settings.Syntax["Delete Note Line"];
+  if (!result.delete_marker?.trim()) throw new Error("Delete Note Line cannot be empty");
   //RegExp section
   result.FROZEN_REGEXP = new RegExp(
     escapeRegex(settings.Syntax["Frozen Fields Line"]) +
-      String.raw` - (.*?):\n((?:[^\n][\n]?)+)`,
+      String.raw` - (.*?):\r?\n([^\r\n]+(?:\r?\n[^\r\n]+)*)`,
     "g",
   );
   result.DECK_REGEXP = new RegExp(
     String.raw`^` +
       escapeRegex(settings.Syntax["Target Deck Line"]) +
-      String.raw`(?:\n|: )(.*)`,
+      String.raw`(?:\r?\n|: )(.*)`,
     "m",
   );
   result.TAG_REGEXP = new RegExp(
     String.raw`^` +
       escapeRegex(settings.Syntax["File Tags Line"]) +
-      String.raw`(?:\n|: )(.*)`,
+      String.raw`(?:\r?\n|: )(.*)`,
     "m",
   );
   result.NOTE_REGEXP = new RegExp(
     String.raw`^` +
       escapeRegex(settings.Syntax["Begin Note"]) +
-      String.raw`\n([\s\S]*?\n)` +
+      String.raw`\r?\n([\s\S]*?\r?\n)` +
       escapeRegex(settings.Syntax["End Note"]),
     "gm",
   );
@@ -1273,7 +1074,7 @@ async function settingToData(app, settings, fields_dict) {
     "g",
   );
   result.EMPTY_REGEXP = new RegExp(
-    escapeRegex(settings.Syntax["Delete Note Line"]) + ID_REGEXP_STR,
+    String.raw`(?<![\w])` + escapeRegex(result.delete_marker) + String.raw`(?:\r?\n){0,3}(?:<!--)?ID: (\d+)(?:-->)?`,
     "g",
   );
   //Just a simple transfer

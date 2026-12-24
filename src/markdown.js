@@ -179,6 +179,7 @@ class FormatConverter {
     );
   }
   format_note_with_url(note, url, field) {
+    if (!(field in note.fields)) throw new Error(`Unknown file link field "${field}"`);
     note.fields[field] +=
       '<br><a href="' + url + '" class="obsidian-link">Obsidian</a>';
   }
@@ -187,15 +188,6 @@ class FormatConverter {
       note.fields[field] += frozen_fields_dict[note.modelName][field];
     }
   }
-  /*
-  // --- upstream obsidian_to_anki_math() (disabled; conflates $ math with \\[ escapes) ---
-  obsidian_to_anki_math(note_text) {
-    return note_text
-      .replace(OBS_DISPLAY_MATH_REGEXP, "\\[$1\\]")
-      .replace(OBS_INLINE_MATH_REGEXP, "\\($1\\)");
-  }
-  // --- end upstream ---
-  */
   restoreObsidianMathAsAnki(
     note_text,
     display_math_matches,
@@ -308,89 +300,11 @@ class FormatConverter {
     );
     return MdToAnkiHtml.convertField(processed, this);
   }
-  // formatObsidianSemantic absorbed into MdFieldProcessor + MdToAnkiHtml
-  /*
-  // --- upstream format() body (obsidian-to-anki-plugin original; disabled) ---
-  format_upstream_DISABLED(note_text, cloze, highlights_to_cloze) {
-    note_text = this.obsidian_to_anki_math(note_text);
-    let math_matches;
-    let inline_code_matches;
-    let display_code_matches;
-    const add_highlight_css = note_text.match(OBS_DISPLAY_CODE_REGEXP)
-      ? true
-      : false;
-    [note_text, math_matches] = this.censor(
-      note_text,
-      ANKI_MATH_REGEXP,
-      MATH_REPLACE
-    );
-    [note_text, display_code_matches] = this.censor(
-      note_text,
-      OBS_DISPLAY_CODE_REGEXP,
-      DISPLAY_CODE_REPLACE
-    );
-    [note_text, inline_code_matches] = this.censor(
-      note_text,
-      OBS_CODE_REGEXP,
-      INLINE_CODE_REPLACE
-    );
-    if (cloze) {
-      if (highlights_to_cloze) {
-        note_text = note_text.replace(HIGHLIGHT_REGEXP, "{$1}");
-      }
-      note_text = this.curly_to_cloze(note_text);
-    }
-    note_text = this.getAndFormatMedias(note_text);
-    note_text = this.formatLinks(note_text);
-    note_text = note_text.replace(
-      HIGHLIGHT_REGEXP,
-      String.raw`<mark>$1</mark>`
-    );
-    note_text = this.decensor(
-      note_text,
-      DISPLAY_CODE_REPLACE,
-      display_code_matches,
-      false
-    );
-    note_text = this.decensor(
-      note_text,
-      INLINE_CODE_REPLACE,
-      inline_code_matches,
-      false
-    );
-    note_text = converter.makeHtml(note_text);
-    note_text = this.decensor(
-      note_text,
-      MATH_REPLACE,
-      math_matches,
-      true
-    ).trim();
-    if (note_text.startsWith(PARA_OPEN) && note_text.endsWith(PARA_CLOSE)) {
-      note_text = note_text.slice(PARA_OPEN.length, -1 * PARA_CLOSE.length);
-    }
-    if (add_highlight_css) {
-      note_text =
-        '<link href="' + CODE_CSS_URL + '" rel="stylesheet">' + note_text;
-    }
-    return note_text;
-  }
-  // --- end upstream format() ---
-  */
 }
 
-/*Performing plugin operations on markdown file contents*/
-const double_regexp = /(?:\r\n|\r|\n)((?:\r\n|\r|\n)(?:<!--)?ID: \d+)/g;
-function id_to_str(identifier, inline = false, comment = false) {
-  let result = "ID: " + identifier.toString();
-  if (comment) {
-    result = "<!--" + result + "-->";
-  }
-  if (inline) {
-    result += " ";
-  } else {
-    result += "\n";
-  }
-  return result;
+function id_to_str(identifier, comment) {
+  const id = "ID: " + identifier;
+  return comment ? "<!--" + id + "-->" : id;
 }
 function string_insert(text, position_inserts) {
   /*Insert strings in position_inserts into text, at indices.
@@ -455,6 +369,7 @@ class AbstractFile {
   constructor(file_contents, path, url, data, file_cache) {
     this.data = data;
     this.file = file_contents;
+    this.newline = file_contents.includes("\r\n") ? "\r\n" : "\n";
     this.path = path;
     this.url = url;
     this.original_file = this.file;
@@ -472,14 +387,9 @@ class AbstractFile {
       frozen_fields_dict[note_type] = temp_dict;
     }
     for (let match of this.file.matchAll(this.data.FROZEN_REGEXP)) {
-      const [note_type, fields] = [match[1], match[2]];
+      const [note_type, fields] = [match[1], match[2].replace(/\r\n/g, "\n")];
       if (!this.data.fields_dict.hasOwnProperty(note_type)) {
-        console.warn(
-          "Unknown note type in frozen fields:",
-          note_type,
-          "in file",
-          this.path,
-        );
+        this.reportParseError(match.index, `Unknown frozen field note type "${note_type}"`);
         continue;
       }
       const virtual_note = note_type + "\n" + fields;
@@ -508,7 +418,9 @@ class AbstractFile {
   }
   scanDeletions() {
     for (let match of this.file.matchAll(this.data.EMPTY_REGEXP)) {
-      this.notes_to_delete.push(parseInt(match[1]));
+      const id = Number(match[1]);
+      if (Number.isSafeInteger(id) && id > 0) this.notes_to_delete.push(id);
+      else this.reportParseError(match.index, "Invalid deletion ID");
     }
   }
   getContextAtIndex(position) {
@@ -534,62 +446,9 @@ class AbstractFile {
     }
     return low ? this.contexts[low - 1].value : this.path;
   }
-  removeEmpties() {
-    this.file = this.file.replace(this.data.EMPTY_REGEXP, "");
-  }
-  getCreateDecks() {
-    let actions = [];
-    for (let note of this.all_notes_to_add) {
-      actions.push(createDeck(note.deckName));
-    }
-    return multi(actions);
-  }
-  getAddNotes() {
-    let actions = [];
-    for (let note of this.all_notes_to_add) {
-      actions.push(addNote(note));
-    }
-    return multi(actions);
-  }
-  getDeleteNotes() {
-    return deleteNotes(this.notes_to_delete);
-  }
-  getUpdateFields() {
-    let actions = [];
-    for (let parsed of this.notes_to_edit) {
-      actions.push(updateNoteFields(parsed.identifier, parsed.note.fields));
-    }
-    return multi(actions);
-  }
-  getNoteInfo() {
-    let IDs = [];
-    for (let parsed of this.notes_to_edit) {
-      IDs.push(parsed.identifier);
-    }
-    return notesInfo(IDs);
-  }
-  getChangeDecks() {
-    return changeDeck(this.card_ids ?? [], this.target_deck);
-  }
-  getClearTags() {
-    let actions = [];
-    for (let parsed of this.notes_to_edit) {
-      const tags = managedTagsForNote(this, parsed);
-      if (tags) {
-        actions.push(removeTags([parsed.identifier], tags));
-      }
-    }
-    return multi(actions);
-  }
-  getAddTags() {
-    let actions = [];
-    for (let parsed of this.notes_to_edit) {
-      const tags = managedTagsForNote(this, parsed);
-      if (tags) {
-        actions.push(addTags([parsed.identifier], tags));
-      }
-    }
-    return multi(actions);
+  removeEmpties(confirmed) {
+    this.file = this.file.replace(this.data.EMPTY_REGEXP, (match, id) =>
+      confirmed.has(Number(id)) ? "" : match);
   }
 }
 class AllFile extends AbstractFile {
@@ -642,215 +501,94 @@ class AllFile extends AbstractFile {
     this.notes_to_delete = [];
     this.card_ids = [];
     this.note_ids = [];
-    this.deferred_id_notes = [];
   }
-  scanNotes() {
-    for (let note_match of this.file.matchAll(this.data.NOTE_REGEXP)) {
-      let [note, position] = [
-        note_match[1],
-        note_match.index +
-          note_match[0].indexOf(note_match[1]) +
-          note_match[1].length,
-      ];
-      // That second thing essentially gets the index of the end of the first capture group.
-      let parsed = new Note(
-        note,
-        this.data.fields_dict,
-        this.data.curly_cloze,
-        this.data.highlights_to_cloze,
-        this.formatter,
-      ).parse(
+  reportParseError(offset, error) {
+    const line = this.original_file.slice(0, offset).split("\n").length;
+    this.data._syncState?.parseError(`${this.path}:${line}: ${error}`);
+  }
+  parseMatch(match, makeNote) {
+    try {
+      const parsed = makeNote().parse(
         this.target_deck,
         this.url,
         this.frozen_fields_dict,
         this.data,
-        this.data.add_context ? this.getContextAtIndex(note_match.index) : "",
+        this.data.add_context ? this.getContextAtIndex(match.index) : "",
       );
-      if (parsed.identifier == null) {
-        // Need to make sure global_tags get added
-        parsed.note.tags.push(...splitTagString(this.global_tags));
-        this.notes_to_add.push(parsed.note);
-        this.id_indexes.push(position);
-      } else if (!isExistingAnkiNote(parsed.identifier, this.data)) {
-        if (parsed.identifier == CLOZE_ERROR) {
-          continue;
-        }
-        // Need to show an error otherwise
-        else if (parsed.identifier == NOTE_TYPE_ERROR) {
-          console.warn(
-            "Did not recognise note type ",
-            parsed.note.modelName,
-            " in file ",
-            this.path,
-          );
-          recordFileScanWarning(this.data, this.path);
-        } else {
-          console.warn(
-            "Note with id",
-            parsed.identifier,
-            " in file ",
-            this.path,
-            " does not exist in Anki!",
-          );
-          recordFileScanWarning(this.data, this.path, true);
-          deferUnresolvedIdNote(this, parsed);
-        }
-      } else {
-        this.notes_to_edit.push(parsed);
+      if (parsed.identifier === NOTE_TYPE_ERROR) {
+        throw new Error(`Unknown note type "${parsed.note.modelName}"`);
       }
+      if (parsed.identifier === CLOZE_ERROR) return null;
+      if (parsed.identifier != null && (!Number.isSafeInteger(parsed.identifier) || parsed.identifier <= 0)) {
+        throw new Error("Invalid Anki note ID");
+      }
+      parsed.offset = match.index;
+      return parsed;
+    } catch (error) {
+      this.reportParseError(match.index, error);
+      return null;
     }
   }
-  scanInlineNotes() {
-    for (let note_match of this.file.matchAll(this.data.INLINE_REGEXP)) {
-      let [note, position] = [
-        note_match[1],
-        note_match.index +
-          note_match[0].indexOf(note_match[1]) +
-          note_match[1].length,
-      ];
-      // That second thing essentially gets the index of the end of the first capture group.
-      let parsed = new InlineNote(
-        note,
-        this.data.fields_dict,
-        this.data.curly_cloze,
-        this.data.highlights_to_cloze,
-        this.formatter,
-      ).parse(
-        this.target_deck,
-        this.url,
-        this.frozen_fields_dict,
-        this.data,
-        this.data.add_context ? this.getContextAtIndex(note_match.index) : "",
-      );
-      if (parsed.identifier == null) {
-        // Need to make sure global_tags get added
-        parsed.note.tags.push(...splitTagString(this.global_tags));
-        this.inline_notes_to_add.push(parsed.note);
-        this.inline_id_indexes.push(position);
-      } else if (!isExistingAnkiNote(parsed.identifier, this.data)) {
-        // Need to show an error
-        if (parsed.identifier == CLOZE_ERROR) {
-          continue;
-        }
-        console.warn(
-          "Note with id",
-          parsed.identifier,
-          " in file ",
-          this.path,
-          " does not exist in Anki!",
-        );
-        recordFileScanWarning(this.data, this.path, true);
-        deferUnresolvedIdNote(this, parsed);
-      } else {
-        this.notes_to_edit.push(parsed);
-      }
+  queueNote(parsed, position, additions, positions) {
+    if (parsed.identifier != null) {
+      this.notes_to_edit.push(parsed);
+      return;
+    }
+    parsed.note.tags.push(...splitTagString(this.global_tags));
+    additions.push(parsed.note);
+    positions.push(position);
+  }
+  scanDelimited(pattern, NoteClass, additions, positions) {
+    for (const match of this.file.matchAll(pattern)) {
+      const parsed = this.parseMatch(match, () => new NoteClass(
+        match[1].replace(/\r\n/g, "\n"), this.data.fields_dict, this.data.curly_cloze, this.data.highlights_to_cloze, this.formatter,
+      ));
+      if (!parsed) continue;
+      const end = match.index + match[0].indexOf(match[1]) + match[1].length;
+      this.queueNote(parsed, end, additions, positions);
     }
   }
   search(note_type, regexp_str) {
-    //Search the file for regex matches
-    //ignoring matches inside ignore_spans,
-    //and adding any matches to ignore_spans.
-    for (let search_id of [true, false]) {
-      for (let search_tags of [true, false]) {
-        let id_str = search_id ? ID_REGEXP_STR : "";
-        let tag_str = search_tags ? TAG_REGEXP_STR : "";
-        let regexp = new RegExp(regexp_str + tag_str + id_str, "gm");
-        for (let match of findignore(regexp, this.file, this.ignore_spans)) {
-          this.ignore_spans.push([match.index, match.index + match[0].length]);
-          const parsed = new RegexNote(
-            match,
-            note_type,
-            this.data.fields_dict,
-            search_tags,
-            search_id,
-            this.data.curly_cloze,
-            this.data.highlights_to_cloze,
-            this.formatter,
-          ).parse(
-            this.target_deck,
-            this.url,
-            this.frozen_fields_dict,
-            this.data,
-            this.data.add_context ? this.getContextAtIndex(match.index) : "",
-          );
-          if (search_id) {
-            if (!isExistingAnkiNote(parsed.identifier, this.data)) {
-              if (parsed.identifier == null) {
-                this.ignore_spans.pop();
-                continue;
-              }
-              if (parsed.identifier == CLOZE_ERROR) {
-                // This means it wasn't actually a note! So we should remove it from ignore_spans
-                this.ignore_spans.pop();
-                continue;
-              }
-              if (parsed.identifier == NOTE_TYPE_ERROR) {
-                console.warn(
-                  "Did not recognise note type ",
-                  parsed.note.modelName,
-                  " in file ",
-                  this.path,
-                );
-                recordFileScanWarning(this.data, this.path);
-                this.ignore_spans.pop();
-                continue;
-              }
-              console.warn(
-                "Note with id",
-                parsed.identifier,
-                " in file ",
-                this.path,
-                " does not exist in Anki!",
-              );
-              recordFileScanWarning(this.data, this.path, true);
-              deferUnresolvedIdNote(this, parsed);
-            } else {
-              this.notes_to_edit.push(parsed);
-            }
-          } else {
-            if (parsed.identifier == CLOZE_ERROR) {
-              // This means it wasn't actually a note! So we should remove it from ignore_spans
-              this.ignore_spans.pop();
+    // Most-specific matches claim a span first, so an existing ID cannot
+    // fall through to the add path before the remote lookup.
+    for (const search_id of [true, false]) {
+      for (const search_tags of [true, false]) {
+        const id = search_id ? ID_REGEXP_STR : "";
+        const tags = search_tags ? TAG_REGEXP_STR : "";
+        const regexp = new RegExp(regexp_str + tags + id, "gm");
+        for (const match of findignore(regexp, this.file, this.ignore_spans)) {
+          const end = match.index + match[0].length;
+          const parsed = this.parseMatch(match, () => new RegexNote(
+            match, note_type, this.data.fields_dict, search_tags, search_id,
+            this.data.curly_cloze, this.data.highlights_to_cloze, this.formatter,
+          ));
+          if (!parsed) continue;
+          this.ignore_spans.push([match.index, end]);
+          if (!search_id) {
+            if (hasDelMarkerAfterMatch(this.file, end, this.data.delete_marker)) continue;
+            const trailing = peekTrailingNoteId(this.file, end);
+            if (trailing != null) {
+              this.reportParseError(match.index, `Unexpected spacing before ID ${trailing}, skipped creation`);
               continue;
             }
-            if (parsed.identifier == NOTE_TYPE_ERROR) {
-              console.warn(
-                "Did not recognise note type ",
-                parsed.note.modelName,
-                " in file ",
-                this.path,
-              );
-              recordFileScanWarning(this.data, this.path);
-              this.ignore_spans.pop();
-              continue;
-            }
-            const afterPos = match.index + match[0].length;
-            if (hasDelMarkerAfterMatch(this.file, afterPos)) {
-              continue;
-            }
-            const trailingId = peekTrailingNoteId(this.file, afterPos);
-            if (
-              trailingId != null &&
-              isExistingAnkiNote(trailingId, this.data)
-            ) {
-              continue;
-            }
-            parsed.note.tags.push(...splitTagString(this.global_tags));
-            this.regex_notes_to_add.push(parsed.note);
-            this.regex_id_indexes.push(match.index + match[0].length);
           }
+          this.queueNote(parsed, end, this.regex_notes_to_add, this.regex_id_indexes);
         }
       }
     }
   }
   scanFile() {
     this.setupScan();
-    this.scanNotes();
-    this.scanInlineNotes();
+    this.scanDelimited(this.data.NOTE_REGEXP, Note, this.notes_to_add, this.id_indexes);
+    this.scanDelimited(this.data.INLINE_REGEXP, InlineNote, this.inline_notes_to_add, this.inline_id_indexes);
     for (let note_type in this.custom_regexps) {
       const regexp_str = this.custom_regexps[note_type];
       if (regexp_str) {
-        this.search(note_type, regexp_str);
+        try {
+          this.search(note_type, regexp_str);
+        } catch (error) {
+          this.reportParseError(0, `Invalid pattern for ${note_type}: ${error}`);
+        }
       }
     }
     this.all_notes_to_add = this.notes_to_add
@@ -858,47 +596,28 @@ class AllFile extends AbstractFile {
       .concat(this.regex_notes_to_add);
     this.scanDeletions();
   }
-  fix_newline_ids() {
-    this.file = this.file.replace(double_regexp, "$1");
-  }
   writeIDs() {
-    let normal_inserts = [];
-    this.id_indexes.forEach((id_position, index) => {
-      const identifier = this.note_ids[index];
-      if (identifier) {
-        normal_inserts.push([
-          id_position,
-          id_to_str(identifier, false, this.data.comment),
-        ]);
+    const inserts = [];
+    let index = 0;
+    for (const positions of [this.id_indexes, this.inline_id_indexes, this.regex_id_indexes]) {
+      for (const position of positions) {
+        const id = this.note_ids[index++];
+        if (!id) continue;
+        const marker = id_to_str(id, this.data.comment);
+        let text;
+        if (positions === this.inline_id_indexes) {
+          const space = /\s/.test(this.file[position - 1]) ? "" : " ";
+          text = space + marker + " ";
+        } else if (positions === this.regex_id_indexes) {
+          const before = this.file[position - 1] === "\n" ? "" : this.newline;
+          const after = /[\r\n]/.test(this.file[position] ?? "") ? "" : this.newline;
+          text = before + marker + after;
+        } else {
+          text = marker + this.newline;
+        }
+        inserts.push([position, text]);
       }
-    });
-    let inline_inserts = [];
-    this.inline_id_indexes.forEach((id_position, index) => {
-      const identifier = this.note_ids[index + this.notes_to_add.length]; //Since regular then inline
-      if (identifier) {
-        inline_inserts.push([
-          id_position,
-          id_to_str(identifier, true, this.data.comment),
-        ]);
-      }
-    });
-    let regex_inserts = [];
-    this.regex_id_indexes.forEach((id_position, index) => {
-      const identifier =
-        this.note_ids[
-          index + this.notes_to_add.length + this.inline_notes_to_add.length
-        ]; // Since regular then inline then regex
-      if (identifier) {
-        regex_inserts.push([
-          id_position,
-          "\n" + id_to_str(identifier, false, this.data.comment),
-        ]);
-      }
-    });
-    this.file = string_insert(
-      this.file,
-      normal_inserts.concat(inline_inserts).concat(regex_inserts),
-    );
-    this.fix_newline_ids();
+    }
+    this.file = string_insert(this.file, inserts);
   }
 }

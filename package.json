@@ -5,6 +5,7 @@
   "engines": { "node": ">=20" },
   "scripts": {
     "build": "node build.mjs",
+    "test:unit": "node --test tests/bundle.test.cjs tests/incremental-sync.test.cjs",
     "test": "node tests/note-type-sync.test.cjs"
   },
   "devDependencies": {

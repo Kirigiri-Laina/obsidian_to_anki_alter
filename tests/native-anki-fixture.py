@@ -12,9 +12,20 @@ package.__path__ = [sys.argv[2]]
 sys.modules[package.__name__] = package
 Services = importlib.import_module("test_ankiconnect.services").Services
 from anki.collection import Collection
+from anki.lang import set_lang
+
+
+# Legacy imports the Qt utility module even for headless operations. Keep the
+# collection and compatibility adapter native but leave the GUI unloaded.
+package.util = types.ModuleType("test_ankiconnect.util")
+sys.modules[package.util.__name__] = package.util
+Legacy = importlib.import_module("test_ankiconnect.legacy").Legacy
 
 
 class Runtime:
+    profile_name = "test"
+    dispatcher = types.SimpleNamespace(params=lambda name, params: params)
+
     def invalidate_predictions(self):
         pass
 
@@ -26,6 +37,7 @@ class Runtime:
 
 
 with tempfile.TemporaryDirectory(prefix="anki-forward-conversion-") as directory:
+    set_lang("en_US")
     col = Collection(str(Path(directory) / "collection.anki2"))
     service = Services(Runtime(), col, "isolated-test-session")
     for name in ["Basic", "Basic (and reversed card)", "Cloze"]:
@@ -62,34 +74,25 @@ with tempfile.TemporaryDirectory(prefix="anki-forward-conversion-") as directory
                 except Exception as error:
                     results.append({"result": None, "error": str(error)})
             return results
+        params = {**params}
         if action == "notesInfo":
-            return [{**snapshot(id), "cards": col.get_note(id).card_ids()} for id in params["notes"]]
-        if action == "cardsInfo":
-            return [{"cardId": id, "ord": col.get_card(id).ord} for id in params["cards"]]
-        if action == "updateNoteFields":
-            note = params["note"]
-            service.notes_update(str(note["id"]), {"fields": note["fields"]})
-        elif action == "createDeck":
-            return col.decks.id(params["deck"])
-        elif action == "getTags":
-            return col.tags.all()
-        elif action == "changeDeck":
-            col.set_deck(params["cards"], col.decks.id(params["deck"]))
-        elif action in ("removeTags", "addTags"):
-            for id in params["notes"]:
-                note = col.get_note(id)
-                for tag in params["tags"].split():
-                    if action == "removeTags":
-                        note.remove_tag(tag)
-                    else:
-                        note.add_tag(tag)
-                col.update_note(note)
-        elif action == "deleteNotes":
-            assert not params["notes"], "Tests must not delete notes"
-        else:
-            raise ValueError("Unexpected legacy action: " + action)
+            params.setdefault("query", None)
+        if action == "storeMediaFile" or any(params.get("note", {}).get(k) for k in ("audio", "video", "picture")):
+            raise AssertionError("The fixture must not access media outside its temporary directory")
+        if action == "deleteNotes":
+            assert not params["notes"], "These tests should never request note deletion"
+        return Legacy(types.SimpleNamespace(runtime=service.runtime), service).call(action, params)
 
     def dispatch(request):
+        if request["kind"] == "generate":
+            notes = []
+            for i in range(request["count"]):
+                note = col.new_note(col.models.by_name("Basic"))
+                note["Front"], note["Comment"], note["Back"] = "Q" + str(i), "comment", "answer"
+                note.tags = ["personal", "Obsidian_to_Anki"]
+                col.add_note(note, col.decks.id("Default"))
+                notes.append(note.id)
+            return notes
         if request["kind"] == "rpc":
             return service.execute(request["method"], request["params"])
         if request["kind"] == "legacy":

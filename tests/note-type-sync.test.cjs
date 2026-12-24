@@ -5,7 +5,7 @@ const vm = require("node:vm");
 const { spawn } = require("node:child_process");
 const { createInterface } = require("node:readline");
 
-const [python, packages, addon] = process.argv.slice(2);
+const [python, packages, addon, baseline] = process.argv.slice(2);
 if (!addon) throw new Error("Usage: node note-type-sync.test.cjs <Python 3.13> <Anki app_packages> <AnkiConnect directory>");
 const native = spawn(python, [path.join(__dirname, "native-anki-fixture.py"), packages, addon], {
   stdio: ["pipe", "pipe", "inherit"],
@@ -104,7 +104,11 @@ async function test(name, run) { await run(); passed++; console.log(`PASS ${name
       await test(`${source} -> ${target}: retain forward ID, scheduling, history; refresh extra cards`, async () => {
         const before = await call({ kind: "create", model: source });
         const { manager, parsed, file } = setup(before, target);
-        await manager.requests_1();
+        const start = calls.length;
+        await manager.syncFiles();
+        const updates = calls.slice(start).flatMap((request) => request.params.actions ?? [request])
+          .filter((request) => request.action === "updateNoteFields");
+        assert.equal(updates.length, 1, "conversion must populate fields exactly once");
         assert.equal(manager.syncWarningCount, 0, manager._warnSources.join("\n"));
         const after = await call({ kind: "snapshot", id: before.noteId });
         verify(before, after, parsed);
@@ -117,7 +121,7 @@ async function test(name, run) { await run(); passed++; console.log(`PASS ${name
     const before = await call({ kind: "create", model: basic });
     const { manager } = setup(before, basic);
     const start = calls.length;
-    await manager.requests_1();
+    await manager.syncFiles();
     assert.equal(manager.syncWarningCount, 0);
     assert(!calls.slice(start).some((request) => request.method));
     const after = await call({ kind: "snapshot", id: before.noteId });
@@ -128,7 +132,7 @@ async function test(name, run) { await run(); passed++; console.log(`PASS ${name
     const before = await call({ kind: "create", model: reversed });
     const { manager, file, parsed } = setup(before, cloze);
     fault = (request) => request.method === "notes.convert";
-    try { await manager.requests_1(); } finally { fault = null; }
+    try { await manager.syncFiles(); } finally { fault = null; }
     assert(manager.failedUpdatePaths.has(file.path));
     assert.equal(manager.getHashes()[file.path], undefined);
     assert.equal(file.notes_to_edit.length, 0);
@@ -136,7 +140,7 @@ async function test(name, run) { await run(); passed++; console.log(`PASS ${name
     file.notes_to_edit = [parsed];
     const retry = new FileManager(manager.app, manager.data, [], manager.file_hashes, []);
     retry.ownFiles = [file]; retry.files = manager.files;
-    await retry.requests_1();
+    await retry.syncFiles();
     verify(before, await call({ kind: "snapshot", id: before.noteId }), parsed);
   });
   await test("Interrupted conversion through Basic resumes while retaining the forward card", async () => {
@@ -144,7 +148,7 @@ async function test(name, run) { await run(); passed++; console.log(`PASS ${name
     const { manager, file, parsed } = setup(before, cloze);
     let conversions = 0;
     fault = (request) => request.method === "notes.convert" && ++conversions === 2;
-    try { await manager.requests_1(); } finally { fault = null; }
+    try { await manager.syncFiles(); } finally { fault = null; }
     const intermediate = await call({ kind: "snapshot", id: before.noteId });
     assert.equal(intermediate.modelName, basic);
     assert.equal(intermediate.cards[0].cardId, before.cards[0].cardId);
@@ -152,35 +156,28 @@ async function test(name, run) { await run(); passed++; console.log(`PASS ${name
     file.notes_to_edit = [parsed];
     const retry = new FileManager(manager.app, manager.data, [], {}, []);
     retry.ownFiles = [file]; retry.files = manager.files;
-    await retry.requests_1();
+    await retry.syncFiles();
     verify(before, await call({ kind: "snapshot", id: before.noteId }), parsed);
   });
   await test("Cloze without c1 is rejected before any conversion", async () => {
     const before = await call({ kind: "create", model: basic });
     const { manager } = setup(before, cloze, "{{c2::no forward deletion}}");
-    await manager.requests_1();
+    await manager.syncFiles();
     assert(manager.failedUpdatePaths.has("fixture.md"));
     assert.deepEqual(await call({ kind: "snapshot", id: before.noteId }), before);
   });
   await test("Source Cloze without ordinal 0 is rejected without losing history", async () => {
     const before = await call({ kind: "create", model: cloze, front: "{{c2::only second deletion}}" });
     const { manager } = setup(before, basic);
-    await manager.requests_1();
+    await manager.syncFiles();
     assert(manager.failedUpdatePaths.has("fixture.md"));
     assert.deepEqual(await call({ kind: "snapshot", id: before.noteId }), before);
   });
   await test("Field update failures after conversion leave the file eligible for retry", async () => {
     const before = await call({ kind: "create", model: basic });
     const { manager, file } = setup(before, reversed);
-    fault = (request) => {
-      function corrupt(action) {
-        if (action.action === "updateNoteFields") action.params.note.fields.Unknown = "invalid field";
-        for (const child of action.params?.actions || []) corrupt(child);
-      }
-      if (request.action === "multi") corrupt(request);
-      return false;
-    };
-    try { await manager.requests_1(); } finally { fault = null; }
+    fault = (request) => request.action === "updateNoteFields";
+    try { await manager.syncFiles(); } finally { fault = null; }
     assert(manager.failedUpdatePaths.has(file.path));
     assert.equal(manager.getHashes()[file.path], undefined);
     const after = await call({ kind: "snapshot", id: before.noteId });
@@ -191,8 +188,7 @@ async function test(name, run) { await run(); passed++; console.log(`PASS ${name
     const before = await call({ kind: "create", model: reversed });
     const { manager, file, parsed } = setup(before, cloze);
     file.notes_to_edit = []; file.deferred_id_notes = [{ parsed }];
-    manager.missingIdPaths.add(file.path);
-    await manager.requests_1();
+    await manager.syncFiles();
     assert.equal(manager.syncWarningCount, 0, manager._warnSources.join("\n"));
     verify(before, await call({ kind: "snapshot", id: before.noteId }), parsed);
     assert.equal(file.deferred_id_notes.length, 0);
@@ -231,5 +227,34 @@ async function test(name, run) { await run(); passed++; console.log(`PASS ${name
     assert.deepEqual(after.cards[0].reviews, before.cards[0].reviews);
     assert.deepEqual(after.cards.map((card) => card.ord), [0, 2]);
   });
+  await test("Native additions preserve intentional duplicates without leaving recovery tags or fields", async () => {
+    const data = { ignored_file_globs: [], template: { tags: ["base"] } };
+    const note = { deckName: "New deck", modelName: basic, tags: ["base", "course"],
+      fields: { Front: "new question", Comment: "", Back: "new answer" },
+      options: { allowDuplicate: true, duplicateScope: "deck" } };
+    const file = Object.assign(Object.create(AbstractFile.prototype), {
+      data, path: "new.md", target_deck: note.deckName, original_file: "new", file: "new",
+      notes_to_edit: [], notes_to_delete: [], all_notes_to_add: [note, note],
+      formatter: { detectedMedia: new Set() }, writeIDs() { this.file = this.note_ids.join(","); },
+    });
+    let content = "new";
+    const app = { vault: { process: async (source, apply) => { content = apply(content); } } };
+    const manager = new FileManager(app, data, [], {}, []);
+    manager.ownFiles = [file];
+    manager.files = [{ path: file.path }];
+    await manager.syncFiles();
+    assert.equal(manager.syncWarningCount, 0, manager._warnSources.join("\n"));
+    assert.equal(content, file.note_ids.join(","));
+    assert.equal(new Set(file.note_ids).size, 2);
+    for (const id of file.note_ids) {
+      const after = await call({ kind: "snapshot", id });
+      assert.deepEqual(after.fields, note.fields);
+      assert.deepEqual(after.tags.sort(), ["base", "course"]);
+      assert.equal(after.cards[0].deck, note.deckName);
+    }
+    const tags = await call({ kind: "legacy", action: "getTags", params: {} });
+    assert(!tags.some((tag) => /ota_?pending/.test(tag)), "No temporary tags in the registry");
+  });
   console.log(`${passed} native Anki integration tests passed; only a temporary collection was used.`);
+  if (baseline) await require("./benchmark.cjs")({ call, calls, XMLHttpRequest }, baseline);
 })().catch((error) => { console.error(error); process.exitCode = 1; }).finally(() => native.stdin.end());
