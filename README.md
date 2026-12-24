@@ -6,7 +6,7 @@
 
 ## 直接安装
 
-从 [最新 Release](https://github.com/Kirigiri-Laina/obsidian_to_anki_alter/releases/latest) 下载 `obsidian-to-anki-plugin.zip`。首次使用前备份 Anki 集合和笔记库。关闭 Obsidian，将压缩包中的文件夹解压到笔记库的 `.obsidian/plugins/` 下。重启后在第三方插件中确认版本，启用插件。需要同步时启动 Anki 和 AnkiConnect，在 Obsidian 命令面板运行 **Scan Vault**。
+从 [最新 Release](https://github.com/Kirigiri-Laina/obsidian_to_anki_alter/releases/latest) 下载 `obsidian-to-anki-plugin.zip`。关闭 Obsidian，将压缩包中的文件夹解压到笔记库的 `.obsidian/plugins/` 下。重启后在第三方插件中确认版本，启用插件。需要同步时启动 Anki 和 AnkiConnect，在 Obsidian 命令面板运行 **Scan Vault**。
 
 **从 3.6.0 升级时保留 `data.json`。** 备份原插件目录，只替换 `main.js`、`manifest.json` 和 `styles.css`。原有设置、文件哈希、字段字典和媒体缓存可继续使用。本项目沿用上游插件 ID，从社区插件市场更新可能覆盖此修改版。
 
