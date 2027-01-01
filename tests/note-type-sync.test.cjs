@@ -29,6 +29,7 @@ function call(message) {
 }
 const calls = [];
 let fault = null;
+let loseResponse = null;
 class XMLHttpRequest {
   constructor() { this.listeners = {}; }
   addEventListener(event, callback) { this.listeners[event] = callback; }
@@ -42,6 +43,7 @@ class XMLHttpRequest {
       if (fault?.(request)) throw new Error("Injected conversion failure");
       const result = await call(rpc ? { kind: "rpc", method: request.method, params: request.params } :
         { kind: "legacy", action: request.action, params: request.params });
+      if (loseResponse?.(request)) return this.listeners.error();
       this.responseText = JSON.stringify(rpc ? { jsonrpc: "2.0", id: 1, result } : { result, error: null });
     } catch (error) {
       this.responseText = JSON.stringify(rpc ? { jsonrpc: "2.0", id: 1, error: { message: error.message } } :
@@ -97,6 +99,37 @@ function verify(before, after, parsed) {
 }
 let passed = 0;
 async function test(name, run) { await run(); passed++; console.log(`PASS ${name}`); }
+function linkedImport(path, body) {
+  const file = { path };
+  const state = { content: "---\ndate modified: before\n---\nTARGET DECK:  Course::New  \n" + body };
+  const plugin = Object.assign(Object.create(MyPlugin.prototype), {
+    app: {
+      vault: {
+        getName: () => "Test", getMarkdownFiles: () => [file], read: async () => state.content,
+        process: async (_, apply) => { state.content = apply(state.content.replace("modified: before", "modified: after")); },
+      },
+      metadataCache: { getCache: () => ({}) },
+    },
+    fields_dict: { [basic]: ["Front", "Comment", "Back"], [cloze]: ["Front", "Comment", "Back"] },
+    settings: {
+      CUSTOM_REGEXPS: { [basic]: "#b (.*?) #a (.*?) #e", [cloze]: "#c (.*?) #a (.*?) #e" },
+      FILE_LINK_FIELDS: {}, CONTEXT_FIELDS: {}, FOLDER_DECKS: {}, FOLDER_TAGS: {}, IGNORED_FILE_GLOBS: [],
+      Defaults: { Deck: "Default", Tag: "base", "Scan Directory": "", "ID Comments": true, "Add File Link": true },
+      Syntax: { "Begin Note": "START", "End Note": "END", "Begin Inline Note": "STARTI", "End Inline Note": "ENDI",
+        "Target Deck Line": "TARGET DECK", "File Tags Line": "FILE TAGS", "Delete Note Line": "DEL", "Frozen Fields Line": "FROZEN" },
+    },
+    file_hashes: {}, added_media: [],
+    async saveData(data) { state.saved = structuredClone(data); },
+    async loadData() { return structuredClone(state.saved); },
+  });
+  state.plugin = plugin;
+  state.scan = async () => {
+    const start = calls.length;
+    await plugin.scanVault();
+    return calls.slice(start).flatMap((request) => request.params.actions ?? [request]);
+  };
+  return state;
+}
 (async () => {
   for (const source of [basic, reversed, cloze]) {
     for (const target of [basic, reversed, cloze]) {
@@ -254,6 +287,56 @@ async function test(name, run) { await run(); passed++; console.log(`PASS ${name
     }
     const tags = await call({ kind: "legacy", action: "getTags", params: {} });
     assert(!tags.some((tag) => /ota_?pending/.test(tag)), "No temporary tags in the registry");
+  });
+  await test("157 mixed additions map back to their original text despite YAML edits and parser order", async () => {
+    const path = "Test/单词/Batch 5.md";
+    const body = Array.from({ length: 157 }, (_, i) => i % 3 === 0 ?
+      `#c {{c1::item ${i}}} #a answer #e` : `#b item ${i} #a answer #e`).join("\n") + "\n";
+    const state = linkedImport(path, body);
+    const requests = await state.scan();
+    assert.deepEqual(requests.filter((r) => r.action === "addNotes").map((r) => r.params.notes.length), [100, 57]);
+    assert(!requests.some((r) => ["addNote", "updateNoteFields", "changeDeck"].includes(r.action)));
+    assert.equal(state.saved.settings.syncState.pending[path], undefined);
+    assert(state.saved["File Hashes"][path]);
+    assert(state.content.startsWith("---\ndate modified: after\n---\n"));
+    assert(state.content.replace(/<!--ID: \d+-->\n/g, "").endsWith(body));
+    const ids = [...state.content.matchAll(/<!--ID: (\d+)-->/g)].map((match) => Number(match[1]));
+    assert.equal(ids.length, 157);
+    assert.equal(new Set(ids).size, 157);
+    for (const [i, id] of ids.entries()) {
+      const after = await call({ kind: "snapshot", id });
+      assert.equal(after.modelName, i % 3 === 0 ? cloze : basic);
+      const front = i % 3 === 0 ? `{{c1::item ${i}}}` : `item ${i}`;
+      assert.equal(after.fields.Front, front + '<br><a href="obsidian://open?vault=Test&file=' +
+        encodeURIComponent(path) + '" class="obsidian-link">Obsidian</a>');
+      assert.equal(after.cards[0].deck, "Course::New");
+    }
+    assert.equal((await state.scan()).length, 0);
+    state.plugin.file_hashes = {};
+    const recheck = await state.scan();
+    assert(recheck.every((r) => ["notesInfo", "getDecks"].includes(r.action)));
+    assert(state.saved["File Hashes"][path]);
+  });
+  await test("a lost native addNotes reply recovers linked IDs with non-ASCII paths and existing copies", async () => {
+    const path = "Test/恢复/Batch 6.md";
+    const body = "#b first #a one #e\n#b second #a two #e\n";
+    const prior = linkedImport(path, body);
+    await prior.scan();
+    assert(prior.saved["File Hashes"][path]);
+    const state = linkedImport(path, body);
+    loseResponse = (request) => request.action === "addNotes";
+    try { await state.scan(); } finally { loseResponse = null; }
+    assert.equal(state.saved.settings.syncState.pending[path].length, 2);
+    assert(!state.content.includes("ID:"));
+    state.plugin.settings = await state.plugin.loadSettings();
+    const retry = await state.scan();
+    assert(!retry.some((r) => ["addNote", "addNotes", "updateNoteFields"].includes(r.action)));
+    assert(state.saved["File Hashes"][path]);
+    assert.equal(state.saved.settings.syncState.pending[path], undefined);
+    const expected = await call({ kind: "legacy", action: "findNotes", params: { query: '"' + encodeURIComponent(path) + '"' } });
+    assert.equal(expected.length, 4);
+    const linked = [...(prior.content + state.content).matchAll(/<!--ID: (\d+)-->/g)].map((m) => Number(m[1]));
+    assert.deepEqual(linked.sort(), expected.sort());
   });
   console.log(`${passed} native Anki integration tests passed; only a temporary collection was used.`);
   if (baseline) await require("./benchmark.cjs")({ call, calls, XMLHttpRequest }, baseline);

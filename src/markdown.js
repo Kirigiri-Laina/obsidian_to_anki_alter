@@ -347,6 +347,14 @@ function* findignore(pattern, text, ignore_spans) {
     if (ignore_spans.length > previousCount) end = Math.max(end, matchEnd);
   }
 }
+function frontmatterLength(text) {
+  const opening = /^\uFEFF?---[ \t]*\r?\n/.exec(text);
+  if (!opening) return 0;
+  const closing = /^---[ \t]*(?:\r?\n|$)/gm;
+  closing.lastIndex = opening[0].length;
+  return closing.exec(text) ? closing.lastIndex : 0;
+}
+
 class AbstractFile {
   file;
   path;
@@ -406,7 +414,9 @@ class AbstractFile {
   }
   setup_target_deck() {
     const result = this.file.match(this.data.DECK_REGEXP);
-    this.target_deck = result ? result[1] : this.data.template["deckName"];
+    this.rawTargetDeck = result ? result[1] : this.data.template.deckName;
+    this.target_deck = this.rawTargetDeck.trim();
+    if (!this.target_deck) throw new Error("Empty target deck");
   }
   setup_global_tags() {
     const result = this.file.match(this.data.TAG_REGEXP);
@@ -595,6 +605,28 @@ class AllFile extends AbstractFile {
       .concat(this.inline_notes_to_add)
       .concat(this.regex_notes_to_add);
     this.scanDeletions();
+  }
+  rebaseFrontmatter(content, cache) {
+    const start = frontmatterLength(this.original_file);
+    const next = frontmatterLength(content);
+    if (this.original_file.slice(start) !== content.slice(next)) return null;
+
+    // A custom pattern can match YAML. Verify both the rendered targets and
+    // their positions relative to the body before accepting a metadata edit.
+    const data = { ...this.data, _syncState: { parseError(message) { throw new Error(message); } } };
+    const latest = new AllFile(content, this.path, this.url, data, cache);
+    latest.scanFile();
+    const targets = (file, offset) => JSON.stringify([
+      file.target_deck, file.global_tags, file.all_notes_to_add, file.notes_to_delete,
+      file.notes_to_edit.map(({ identifier, note, offset: pos }) => [identifier, note, pos - offset]),
+      ...[file.id_indexes, file.inline_id_indexes, file.regex_id_indexes]
+        .map((positions) => positions.map((pos) => pos - offset)),
+    ]);
+    if (targets(this, start) !== targets(latest, next)) return null;
+    if ([...latest.id_indexes, ...latest.inline_id_indexes, ...latest.regex_id_indexes]
+      .some((pos) => pos < next) || content.slice(0, next).match(this.data.EMPTY_REGEXP)) return null;
+    latest.note_ids = this.note_ids;
+    return latest;
   }
   writeIDs() {
     const inserts = [];

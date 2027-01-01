@@ -25,6 +25,11 @@ function fixture(contents = {}) {
       fields: { Front: { value: front, order: 0 }, Back: { value: back, order: 1 } },
     });
   }
+  function add(note) {
+    const id = ++next;
+    seed(id, { front: note.fields.Front, back: note.fields.Back, tags: note.tags, deck: note.deckName });
+    return id;
+  }
   function handle(action, params) {
     params = structuredClone(params);
     requests.push({ action, params });
@@ -38,9 +43,10 @@ function fixture(contents = {}) {
         return api.reply?.(params.actions, replies) ?? replies;
       }
       case "findNotes": {
-        assert.match(params.query, /^otapending[a-f0-9]{32}$/);
+        assert.match(params.query, /^(?:otapending[a-f0-9]{32}|"[^"]+\.md")$/);
+        const query = params.query.replaceAll('"', "");
         return [...db.values()].filter((note) => Object.values(note.fields)
-          .some(({ value }) => value.includes(params.query))).map((n) => n.noteId);
+          .some(({ value }) => value.includes(query))).map((n) => n.noteId);
       }
       case "notesInfo": return params.notes.map((id) => structuredClone(db.get(id) ?? {}));
       case "getDecks": {
@@ -67,12 +73,13 @@ function fixture(contents = {}) {
       case "changeDeck":
         for (const id of params.cards) decks.set(id, params.deck);
         return null;
-      case "addNote": {
-        const note = params.note;
-        const id = ++next;
-        seed(id, { front: note.fields.Front, back: note.fields.Back, tags: note.tags, deck: note.deckName });
-        return id;
+      case "canAddNotesWithErrorDetail":
+        return params.notes.map((note) => api.validate?.(note) ?? { canAdd: true });
+      case "addNotes": {
+        const reply = params.notes.map((note, i) => api.rejectAdd?.(note, i) ? null : add(note));
+        return api.addReply?.(reply) ?? reply;
       }
+      case "addNote": return add(params.note);
       case "createDeck": return 1;
       case "deleteNotes":
         for (const id of params.notes) db.delete(id);
@@ -235,6 +242,59 @@ test("failed deletion keeps its marker, successful deletion preserves adjacent u
   assert.equal(f.contents["a.md"], " suffix\n");
 });
 
+test("157 linked additions survive a concurrent YAML timestamp edit without extra field writes or moves", async () => {
+  const header = "---\ndate modified: 2026-01-01 10:00\n---\nTARGET DECK:  Default::Language  \n";
+  const latest = header.replace("10:00", "10:01\ntagged: true");
+  const cards = Array.from({ length: 157 }, (_, i) => block(null, "A" + i, "Q" + i)).join("\n");
+  const f = fixture({ "Batch import.md": header + cards });
+  f.plugin.settings.Defaults["Add File Link"] = true;
+  let saves = 0;
+  f.onSave = () => { saves++; };
+  f.beforeWrite = () => { f.contents["Batch import.md"] = latest + cards; };
+  await f.scan();
+  f.checkSuccess();
+  assert.equal(f.contents["Batch import.md"], latest + Array.from({ length: 157 }, (_, i) =>
+    block(100001 + i, "A" + i, "Q" + i)).join("\n"));
+  assert.deepEqual(f.action("addNotes").map((batch) => batch.notes.length), [100, 57]);
+  assert.deepEqual(f.action("canAddNotesWithErrorDetail").map((batch) => batch.notes.length), [100, 57]);
+  assert.deepEqual(f.action("createDeck"), [{ deck: "Default::Language" }]);
+  assert.equal(f.action("findNotes").length, 1);
+  assert.equal(f.action("addNote").length + f.action("changeDeck").length + f.action("updateNoteFields").length, 0);
+  assert.equal(f.action("notesInfo").length, 2);
+  assert.equal(saves, 4);
+  assert.equal(f.db.size, 157);
+  assert.equal(Object.keys(f.saved.settings.syncState.managed).length, 157);
+  assert.doesNotMatch(JSON.stringify([...f.db.values()]), /otapending/);
+  assert.deepEqual(f.saved.settings.syncState.pending, {});
+  await f.restart();
+  await f.scan();
+  f.checkSuccess();
+  assert.equal(f.requests.length, 0);
+});
+
+test("a newly added YAML header preserves CRLF and both inline and regex ID positions", async () => {
+  const body = "STARTI [Basic] Front: inline Back: answer ENDI\r\n#b regex #a answer #e\r\n";
+  const f = fixture({ "a.md": body });
+  const header = "---\r\ndate modified: now\r\n---\r\n";
+  f.plugin.settings.CUSTOM_REGEXPS.Basic = "#b (.*?) #a (.*?) #e";
+  f.beforeWrite = () => { f.contents["a.md"] = header + body; };
+  await f.scan();
+  f.checkSuccess();
+  assert.equal(f.contents["a.md"], header + body.replace(" ENDI", " <!--ID: 100001--> ENDI")
+    .replace("#e\r\n", "#e\r\n<!--ID: 100002-->\r\n"));
+});
+
+test("a header change affecting a sync directive is not silently cached or written over", async () => {
+  const text = "---\nFILE TAGS: old\n---\n" + block(null);
+  const f = fixture({ "a.md": text });
+  f.beforeWrite = () => { f.contents["a.md"] = text.replace("old", "new"); };
+  await f.scan();
+  assert.match(f.messages.at(-1), /write-back/);
+  assert.equal(f.contents["a.md"], text.replace("old", "new"));
+  assert.equal(f.saved["File Hashes"]["a.md"], undefined);
+  assert.equal(f.saved.settings.syncState.pending["a.md"][0].id, 100001);
+});
+
 test("a concurrent Markdown edit survives; restart reuses the created ID exactly once", async () => {
   const f = fixture({ "a.md": block(null) });
   f.beforeWrite = () => { f.contents["a.md"] += "\nmy edit"; };
@@ -255,15 +315,13 @@ test("a concurrent Markdown edit survives; restart reuses the created ID exactly
 
 test("recover a lost creation response across restart without merging legitimate duplicates", async () => {
   const f = fixture({ "a.md": block(null) + "\n" + block(null) });
-  f.reply = (jobs) => {
-    if (jobs[0].action === "addNote") throw new Error("lost response");
-  };
+  f.addReply = () => { throw new Error("lost response"); };
   await f.scan();
   assert.match(f.messages.at(-1), /lost response/);
   assert.equal(f.db.size, 2);
   assert.equal(f.action("createDeck").length, 1);
   await f.restart();
-  f.reply = null;
+  f.addReply = null;
   await f.scan();
   f.checkSuccess();
   assert.equal(f.action("findNotes").length, 2);
@@ -276,19 +334,169 @@ test("recover a lost creation response across restart without merging legitimate
   assert.equal(f.db.size, 2);
 });
 
+test("linked recovery excludes a pre-existing identical note and does not repeat a lost batch", async () => {
+  const f = fixture({ "a.md": block(null, "first") + "\n" + block(null, "second") });
+  f.plugin.settings.Defaults["Add File Link"] = true;
+  f.seed(901, { front: 'question<br><a href="obsidian://open?vault=test&file=a.md" class="obsidian-link">Obsidian</a>',
+    back: "first", tags: ["personal"] });
+  f.addReply = () => { throw new Error("lost response"); };
+  await f.scan();
+  assert.match(f.messages.at(-1), /lost response/);
+  assert.equal(f.db.size, 3);
+  assert.ok(f.saved.settings.syncState.pending["a.md"].every((r) => r.after === 901 && !r.token && !r.id));
+  f.addReply = null;
+  await f.restart();
+  await f.scan();
+  f.checkSuccess();
+  assert.equal(f.action("addNote").length + f.action("addNotes").length, 0);
+  assert.equal(f.contents["a.md"], block(100001, "first") + "\n" + block(100002, "second"));
+  assert.equal(f.db.size, 3);
+  assert.deepEqual(f.db.get(901).tags, ["personal"]);
+  assert.deepEqual(f.saved.settings.syncState.pending, {});
+});
+
+test("a non-unique linked result stays pending while an unambiguous sibling is linked", async () => {
+  const f = fixture({ "a.md": block(null, "first") + "\n" + block(null, "second") });
+  f.plugin.settings.Defaults["Add File Link"] = true;
+  f.addReply = () => { throw new Error("response interrupted"); };
+  await f.scan();
+  f.seed(200001, { front: f.db.get(100001).fields.Front.value, back: "first" });
+  f.addReply = null;
+  await f.restart();
+  await f.scan();
+  assert.match(f.messages.at(-1), /pending-add/);
+  assert.equal(f.contents["a.md"], block(null, "first") + "\n" + block(100002, "second"));
+  assert.equal(f.saved.settings.syncState.pending["a.md"].length, 1);
+  assert.equal(f.plugin.file_hashes["a.md"], undefined);
+  assert.equal(f.db.size, 3);
+});
+
+test("identical linked additions still recover by separate markers", async () => {
+  const f = fixture({ "a.md": block(null) + "\n" + block(null) + "\n" + block(null, "unique") });
+  f.plugin.settings.Defaults["Add File Link"] = true;
+  f.addReply = () => { throw new Error("response interrupted"); };
+  await f.scan();
+  const records = f.saved.settings.syncState.pending["a.md"];
+  assert.ok(records[0].token && records[1].token && !records[2].token);
+  assert.notEqual(records[0].token, records[1].token);
+  f.addReply = null;
+  await f.restart();
+  await f.scan();
+  f.checkSuccess();
+  assert.equal(f.action("updateNoteFields").length, 2);
+  assert.equal(f.contents["a.md"], block(100001) + "\n" + block(100002) + "\n" + block(100003, "unique"));
+  assert.equal(f.db.size, 3);
+});
+
 test("successful additions keep their positions when another addition fails", async () => {
   const f = fixture({ "a.md": block(null, "bad") + "\n" + block(null, "good") });
-  f.intercept = (action, params) => {
-    if (action === "addNote" && params.note.fields.Back === "bad") throw new Error("add rejected");
-  };
+  f.rejectAdd = (note) => note.fields.Back === "bad";
   await f.scan();
   assert.equal(f.contents["a.md"], block(null, "bad") + "\n" + block(100001, "good"));
   assert.equal(f.plugin.file_hashes["a.md"], undefined);
-  f.intercept = null;
+  f.rejectAdd = null;
   await f.scan();
   f.checkSuccess();
   assert.equal(f.action("addNote").length, 1);
   assert.equal(f.contents["a.md"], block(100002, "bad") + "\n" + block(100001, "good"));
+});
+
+test("preflight excludes only the invalid row of an atomic batch", async () => {
+  const f = fixture({ "a.md": ["one", "bad", "three"].map((back) => block(null, back)).join("\n") });
+  f.validate = (note) => note.fields.Back === "bad" ? { canAdd: false, error: "bad note" } : null;
+  await f.scan();
+  assert.match(f.messages.at(-1), /addition 2: bad note/);
+  assert.deepEqual(f.action("addNotes")[0].notes.map((note) => note.fields.Back), ["one", "three"]);
+  assert.equal(f.contents["a.md"], [block(100001, "one"), block(null, "bad"), block(100002, "three")].join("\n"));
+  assert.deepEqual(f.saved.settings.syncState.pending, {});
+  assert.equal(f.saved["File Hashes"]["a.md"], undefined);
+  f.validate = null;
+  await f.scan();
+  f.checkSuccess();
+  assert.equal(f.action("addNote").length, 1);
+  assert.equal(f.db.size, 3);
+});
+
+test("a lost second batch writes the confirmed prefix and recovers the rest without repeating creation", async () => {
+  const rows = Array.from({ length: 105 }, (_, i) => block(null, "answer " + i));
+  const f = fixture({ "a.md": rows.join("\n") });
+  f.plugin.settings.Defaults["Add File Link"] = true;
+  f.addReply = (reply) => { if (reply.length === 5) throw new Error("lost batch 2"); };
+  await f.scan();
+  assert.match(f.messages.at(-1), /lost batch 2/);
+  assert.equal(f.contents["a.md"].match(/<!--ID: /g).length, 100);
+  assert.equal(f.saved.settings.syncState.pending["a.md"].length, 5);
+  assert.equal(f.saved["File Hashes"]["a.md"], undefined);
+  f.addReply = null;
+  await f.restart();
+  await f.scan();
+  f.checkSuccess();
+  assert.equal(f.action("addNotes").length + f.action("addNote").length, 0);
+  assert.equal(f.contents["a.md"], rows.map((_, i) => block(100001 + i, "answer " + i)).join("\n"));
+  assert.equal(f.db.size, 105);
+  assert.deepEqual(f.saved.settings.syncState.pending, {});
+});
+
+test("malformed and duplicate batch results never trigger immediate fallback or link unverified IDs", async () => {
+  for (const corrupt of [(ids) => ids.slice(1), ([id]) => [id, id], ([id]) => [id, "bad id"]]) {
+    const f = fixture({ "a.md": block(null, "A") + "\n" + block(null, "B") });
+    f.addReply = corrupt;
+    await f.scan();
+    assert.match(f.messages.at(-1), /Scan Vault failed/);
+    assert.equal(f.action("addNote").length, 0);
+    assert.equal(f.saved.settings.syncState.pending["a.md"].length, 2);
+    assert.doesNotMatch(f.contents["a.md"], /ID:/);
+    f.addReply = null;
+    await f.restart();
+    await f.scan();
+    f.checkSuccess();
+    assert.equal(f.db.size, 2);
+    assert.equal(f.contents["a.md"], block(100001, "A") + "\n" + block(100002, "B"));
+  }
+});
+
+test("an explicitly unsupported batch API retains the v6 single-note path", async () => {
+  for (const unsupported of ["canAddNotesWithErrorDetail", "addNotes"]) {
+    const f = fixture({ "a.md": block(null) + "\n" + block(null) });
+    f.intercept = (action) => { if (action === unsupported) throw "unsupported action"; };
+    await f.scan();
+    f.checkSuccess();
+    assert.equal(f.action("addNote").length, 2);
+    assert.equal(f.contents["a.md"], block(100001) + "\n" + block(100002));
+    assert.equal(f.db.size, 2);
+  }
+});
+
+test("legacy pending records from an untrimmed deck name resume through a changed timestamp", async () => {
+  const f = fixture({ "a.md": "---\ndate modified: then\n---\nTARGET DECK:  Language\n" + block(null) });
+  f.beforeWrite = () => { throw new Error("interrupted"); };
+  await f.scan();
+  const record = f.saved.settings.syncState.pending["a.md"][0];
+  const old = f.action("addNote")[0].note;
+  old.fields.Front = "question";
+  old.deckName = " Language";
+  record.hash = require("node:crypto").createHash("md5").update(JSON.stringify(old)).digest("hex");
+  f.contents["a.md"] = f.contents["a.md"].replace("then", "now");
+  f.beforeWrite = null;
+  await f.restart();
+  await f.scan();
+  f.checkSuccess();
+  assert.equal(f.action("addNote").length + f.action("changeDeck").length, 0);
+  assert.ok(f.contents["a.md"].endsWith(block(100001)));
+  assert.equal(f.db.size, 1);
+  assert.deepEqual(f.saved.settings.syncState.pending, {});
+});
+
+test("never overwrite an edited new note when verifying marker-free additions", async () => {
+  const f = fixture({ "a.md": block(null, "A") + "\n" + block(null, "B") });
+  f.plugin.settings.Defaults["Add File Link"] = true;
+  f.addReply = ([id]) => { f.db.get(id).fields.Back.value = "edited in Anki"; };
+  await f.scan();
+  assert.match(f.messages.at(-1), /Pending note changed/);
+  assert.equal(f.contents["a.md"], block(null, "A") + "\n" + block(100002, "B"));
+  assert.equal(f.db.get(100001).fields.Back.value, "edited in Anki");
+  assert.equal(f.action("updateNoteFields").length, 0);
+  assert.equal(f.saved.settings.syncState.pending["a.md"][0].id, 100001);
 });
 
 test("each media acknowledgement affects only its own cache entry and source files", async () => {
@@ -356,7 +564,7 @@ test("regex and inline additions round-trip together, missing IDs never become a
   f.plugin.settings.CUSTOM_REGEXPS.Basic = "#b (.*?) #a (.*?) #e";
   f.seed(333);
   await f.scan();
-  assert.equal(f.action("addNote").length, 2);
+  assert.equal(f.action("addNotes")[0].notes.length, 2);
   assert.match(f.contents["a.md"], /#b first #a answer #e\n<!--ID: 100002-->/);
   assert.match(f.contents["a.md"], /answer <!--ID: 100001--> ENDI/);
   assert.match(f.contents["a.md"], /ID: 222/);
@@ -478,6 +686,59 @@ test("a rejected durable checkpoint blocks additions, then an ordinary retry suc
   await f.scan();
   f.checkSuccess();
   assert.equal(f.db.size, 1);
+});
+
+test("rejecting an addition checkpoint never sends the batch or leaves unsent rows pending", async () => {
+  const f = fixture({ "a.md": block(null, "A") + "\n" + block(null, "B") });
+  f.plugin.settings.Defaults["Add File Link"] = true;
+  f.onSave = (data) => { if (data.settings.syncState.pending["a.md"]) throw new Error("disk full"); };
+  await f.scan();
+  assert.match(f.messages.at(-1), /disk full/);
+  assert.equal(f.action("addNotes").length + f.action("addNote").length, 0);
+  assert.deepEqual(f.saved.settings.syncState.pending, {});
+  f.onSave = null;
+  await f.restart();
+  await f.scan();
+  f.checkSuccess();
+  assert.equal(f.db.size, 2);
+});
+
+test("batch additions and preflight obey the UTF-8 request budget across files", async () => {
+  const large = "字".repeat(90000);
+  const f = fixture({ "a.md": [0, 1].map((i) => block(null, large + i)).join("\n"),
+    "b.md": [2, 3, 4, 5].map((i) => block(null, large + i)).join("\n") });
+  f.plugin.settings.Defaults["Add File Link"] = true;
+  await f.scan();
+  f.checkSuccess();
+  for (const action of ["canAddNotesWithErrorDetail", "addNotes"]) {
+    const batches = f.action(action);
+    assert.deepEqual(batches.map((batch) => batch.notes.length), [3, 3]);
+    for (const params of batches) {
+      assert.ok(Buffer.byteLength(JSON.stringify({ action, params, version: 6 })) <= 1024 * 1024);
+    }
+  }
+  assert.equal(f.db.size, 6);
+  assert.equal(f.action("createDeck").length, 1);
+  assert.equal(f.contents["a.md"].match(/<!--ID: /g).length, 2);
+  assert.equal(f.contents["b.md"].match(/<!--ID: /g).length, 4);
+});
+
+test("an unconfirmed linked request never attaches an old copy after restarting", async () => {
+  const f = fixture({ "a.md": block(null, "A") + "\n" + block(null, "B") });
+  f.plugin.settings.Defaults["Add File Link"] = true;
+  f.seed(70, { front: 'question<br><a href="obsidian://open?vault=test&file=a.md" class="obsidian-link">Obsidian</a>',
+    back: "A", tags: ["private"] });
+  f.intercept = (action) => { if (action === "addNotes") throw new Error("request interrupted"); };
+  await f.scan();
+  assert.equal(f.db.size, 1);
+  f.intercept = null;
+  await f.restart();
+  await f.scan();
+  assert.match(f.messages.at(-1), /pending-add/);
+  assert.equal(f.action("addNotes").length + f.action("addNote").length, 0);
+  assert.doesNotMatch(f.contents["a.md"], /ID:/);
+  assert.deepEqual(f.db.get(70).tags, ["private"]);
+  assert.equal(f.saved.settings.syncState.pending["a.md"].length, 2);
 });
 
 test("CRLF files keep unrelated whitespace, existing IDs and insertion boundaries on forced rescans", async () => {
